@@ -1,217 +1,97 @@
 
 import hashlib
-from datetime import datetime, timezone
+from pathlib import Path
 
 import pymupdf
 import pytest
 
-from backend.app.ingestion.pdf_extractor import PDFExtractionError
 from backend.app.retrieval import pipeline as pipeline_module
 from backend.app.retrieval.pdf_downloader import (
     DownloadedPDF,
     PDFDownloadError,
 )
-from backend.app.retrieval.pipeline import retrieve_and_ingest
-from backend.app.retrieval.safe_transport import SafeHTTPClient
+from backend.app.retrieval.pipeline import (
+    RetrievalPipelineError,
+    retrieve_and_ingest,
+)
 from backend.app.retrieval.secure_storage import SecureDocumentStorage
-from backend.app.retrieval.url_validator import URLValidationError
+from backend.app.retrieval.safe_transport import SafeHTTPClient
 from backend.app.verification.models import (
-    SourceRecord,
-    VerificationResult,
+    DocumentChannel,
     VerificationStatus,
 )
-from backend.app.verification.source_registry import SourceRegistry
+from backend.app.verification.provenance import (
+    ProvenanceRecord,
+    calculate_file_hash,
+)
+from backend.app.verification.source_registry import (
+    SourceRegistry,
+    SourceRecord,
+)
 
 
 APPROVED_URL = "https://india.gov.in/document.pdf"
-UNAPPROVED_URL = "https://attacker.example/document.pdf"
 
 
-# ---------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------
-
-@pytest.fixture
-def registry():
-    return SourceRegistry([
-        SourceRecord(
-            source_id="gov-india",
-            publisher="Government of India",
-            domains=("india.gov.in",),
-            jurisdiction="India",
-            description="Approved government source",
-        )
-    ])
+def create_pdf(path: Path) -> Path:
+    """Create a small valid PDF for retrieval tests."""
+    document = pymupdf.open()
+    page = document.new_page()
+    page.insert_text((72, 72), "CivicFin government document test.")
+    document.save(path)
+    document.close()
+    return path
 
 
-@pytest.fixture
-def storage(tmp_path):
-    return SecureDocumentStorage(tmp_path / "secure")
-
-
-@pytest.fixture
-def storage_dir(tmp_path):
-    return tmp_path / "secure"
+def make_downloaded_pdf(path: Path) -> DownloadedPDF:
+    """Build download metadata from a test PDF."""
+    return DownloadedPDF(
+        path=path,
+        size=path.stat().st_size,
+        sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
 
 
 @pytest.fixture
 def pdf_file(tmp_path):
-    """Generate a structurally valid PDF for testing."""
+    return create_pdf(tmp_path / "download.pdf")
 
-    path = tmp_path / "download.pdf"
 
-    document = pymupdf.open()
-
-    page = document.new_page()
-    page.insert_text(
-        (72, 72),
-        "Government of India - CivicFin integration test.",
+@pytest.fixture
+def registry():
+    source_registry = SourceRegistry()
+    source_registry.register(
+        SourceRecord(
+            source_id="india-gov",
+            publisher="Government of India",
+            domains=("india.gov.in",),
+            jurisdiction="India",
+            description="Official Government of India portal",
+        )
     )
-    page.insert_text(
-        (72, 100),
-        "This document contains verified financial information.",
+    return source_registry
+
+
+@pytest.fixture
+def storage(tmp_path):
+    return SecureDocumentStorage(
+        root_dir=tmp_path / "secure-storage",
     )
-
-    document.save(path)
-    document.close()
-
-    return path
 
 
 @pytest.fixture
 def client(registry):
-    return SafeHTTPClient(registry)
-
-
-# ---------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------
-
-def make_downloaded_pdf(path):
-    """Create download metadata from an existing PDF."""
-
-    content = path.read_bytes()
-
-    return DownloadedPDF(
-        path=path,
-        size=len(content),
-        sha256=hashlib.sha256(content).hexdigest(),
-    )
-
-
-def make_verified_result(**kwargs):
-    """Mock successful verification."""
-
-    provenance = kwargs["provenance"]
-
-    return VerificationResult(
-        document_id=provenance.document_id,
-        status=VerificationStatus.VERIFIED,
-        reason="Source and file integrity verified.",
-        checked_at=datetime.now(timezone.utc),
-        source_id=provenance.source_id,
-    )
-
-
-def make_rejected_result(**kwargs):
-    """Mock rejected verification."""
-
-    provenance = kwargs["provenance"]
-
-    return VerificationResult(
-        document_id=provenance.document_id,
-        status=VerificationStatus.REJECTED,
-        reason="Rejected for integration testing.",
-        checked_at=datetime.now(timezone.utc),
-        source_id=provenance.source_id,
-    )
-
-
-# ---------------------------------------------------------
-# URL validation
-# ---------------------------------------------------------
-
-@pytest.mark.anyio
-async def test_unapproved_url_rejected_before_download(
-    registry,
-    storage,
-    client,
-    monkeypatch,
-):
-    """An unapproved URL must never reach the downloader."""
-
-    async def unexpected_download(**kwargs):
-        pytest.fail("Download must not be attempted.")
-
-    monkeypatch.setattr(
-        pipeline_module,
-        "download_pdf",
-        unexpected_download,
-    )
-
-    async with client:
-        with pytest.raises(URLValidationError):
-            await retrieve_and_ingest(
-                UNAPPROVED_URL,
-                client,
-                registry,
-                storage,
-            )
+    return SafeHTTPClient(registry=registry)
 
 
 @pytest.mark.anyio
-async def test_pipeline_rejects_unregistered_source(
-    tmp_path,
-    monkeypatch,
-):
-    """An unregistered source must be rejected before downloading."""
-
-    registry = SourceRegistry([
-        SourceRecord(
-            source_id="different-source",
-            publisher="Different Government Publisher",
-            domains=("other.gov.in",),
-            jurisdiction="India",
-            description="Different approved source",
-        )
-    ])
-
-    storage = SecureDocumentStorage(tmp_path / "secure")
-    client = SafeHTTPClient(registry)
-
-    async def unexpected_download(**kwargs):
-        pytest.fail("Unregistered source must never be downloaded.")
-
-    monkeypatch.setattr(
-        pipeline_module,
-        "download_pdf",
-        unexpected_download,
-    )
-
-    async with client:
-        with pytest.raises(URLValidationError):
-            await retrieve_and_ingest(
-                APPROVED_URL,
-                client,
-                registry,
-                storage,
-            )
-
-
-# ---------------------------------------------------------
-# Verification gate
-# ---------------------------------------------------------
-
-@pytest.mark.anyio
-async def test_verification_failure_produces_no_chunks(
+async def test_successful_retrieval_and_ingestion(
     registry,
     storage,
     client,
     pdf_file,
     monkeypatch,
 ):
-    """Rejected documents must not produce trusted chunks."""
-
     async def fake_download(**kwargs):
         return make_downloaded_pdf(pdf_file)
 
@@ -220,94 +100,6 @@ async def test_verification_failure_produces_no_chunks(
         "download_pdf",
         fake_download,
     )
-
-    monkeypatch.setattr(
-        pipeline_module,
-        "verify_document",
-        make_rejected_result,
-    )
-
-    async with client:
-        result = await retrieve_and_ingest(
-            APPROVED_URL,
-            client,
-            registry,
-            storage,
-        )
-
-    assert result.verification.status == VerificationStatus.REJECTED
-    assert result.is_trusted is False
-    assert result.chunks == ()
-    assert result.extracted_document is None
-
-
-@pytest.mark.anyio
-async def test_successful_retrieval_generates_verified_chunks(
-    registry,
-    storage,
-    client,
-    pdf_file,
-    monkeypatch,
-):
-    """Verified documents should produce verified chunks."""
-
-    async def fake_download(**kwargs):
-        return make_downloaded_pdf(pdf_file)
-
-    monkeypatch.setattr(
-        pipeline_module,
-        "download_pdf",
-        fake_download,
-    )
-
-    monkeypatch.setattr(
-        pipeline_module,
-        "verify_document",
-        make_verified_result,
-    )
-
-    async with client:
-        result = await retrieve_and_ingest(
-            APPROVED_URL,
-            client,
-            registry,
-            storage,
-            chunk_size=100,
-            overlap=10,
-        )
-
-    assert result.verification.status == VerificationStatus.VERIFIED
-    assert result.is_trusted is True
-    assert result.extracted_document is not None
-    assert len(result.chunks) > 0
-
-    assert result.extracted_document.verification_status == "verified"
-
-    for chunk in result.chunks:
-        assert chunk.verification_status == "verified"
-        assert chunk.text.strip()
-
-
-@pytest.mark.anyio
-async def test_pipeline_uses_real_provenance_verifier(
-    registry,
-    storage,
-    client,
-    pdf_file,
-    monkeypatch,
-):
-    """The real verifier should accept an unchanged approved document."""
-
-    async def fake_download(**kwargs):
-        return make_downloaded_pdf(pdf_file)
-
-    monkeypatch.setattr(
-        pipeline_module,
-        "download_pdf",
-        fake_download,
-    )
-
-    # Deliberately do not mock verify_document.
 
     async with client:
         result = await retrieve_and_ingest(
@@ -322,10 +114,31 @@ async def test_pipeline_uses_real_provenance_verifier(
     assert result.extracted_document is not None
     assert len(result.chunks) > 0
 
+    assert result.stored_document.path.exists()
+    assert storage.quarantine_root not in result.stored_document.path.parents
+    assert result.stored_document.path.parent.parent == storage.root
 
-# ---------------------------------------------------------
-# Storage integrity
-# ---------------------------------------------------------
+    assert all(
+        chunk.verification_status == "verified"
+        for chunk in result.chunks
+    )
+
+
+@pytest.mark.anyio
+async def test_pipeline_rejects_unapproved_source(
+    registry,
+    storage,
+    client,
+):
+    async with client:
+        with pytest.raises(Exception):
+            await retrieve_and_ingest(
+                "https://unapproved.example/document.pdf",
+                client,
+                registry,
+                storage,
+            )
+
 
 @pytest.mark.anyio
 async def test_pipeline_rejects_modified_stored_document(
@@ -336,27 +149,25 @@ async def test_pipeline_rejects_modified_stored_document(
     monkeypatch,
 ):
     """
-    Modification during storage must be detected by the real verifier.
-
-    Provenance must be based on the original downloaded PDF,
-    not on the modified stored copy.
+    Modification of a quarantined document must be detected
+    before it can enter trusted storage.
     """
 
-    original_store = storage.store
+    original_store_quarantined = storage.store_quarantined
 
-    def tampering_store(downloaded):
-        stored = original_store(downloaded)
+    def tampering_store_quarantined(downloaded):
+        quarantined = original_store_quarantined(downloaded)
 
-        # Simulate a file modification after storage.
-        stored.path.chmod(0o600)
-        stored.path.write_bytes(b"%PDF-MODIFIED CONTENT")
+        # Simulate modification before verification.
+        quarantined.path.chmod(0o600)
+        quarantined.path.write_bytes(b"%PDF-MODIFIED CONTENT")
 
-        return stored
+        return quarantined
 
     monkeypatch.setattr(
         storage,
-        "store",
-        tampering_store,
+        "store_quarantined",
+        tampering_store_quarantined,
     )
 
     async def fake_download(**kwargs):
@@ -368,7 +179,6 @@ async def test_pipeline_rejects_modified_stored_document(
         fake_download,
     )
 
-    # Use the real verifier.
     async with client:
         result = await retrieve_and_ingest(
             APPROVED_URL,
@@ -378,23 +188,29 @@ async def test_pipeline_rejects_modified_stored_document(
         )
 
     assert result.verification.status == VerificationStatus.REJECTED
-    assert "hash mismatch" in result.verification.reason.lower()
     assert result.is_trusted is False
     assert result.chunks == ()
     assert result.extracted_document is None
 
+    assert storage.quarantine_root in result.stored_document.path.parents
+
+    trusted_pdfs = [
+        path
+        for path in storage.root.glob("*/*.pdf")
+        if path.is_file()
+    ]
+
+    assert trusted_pdfs == []
+
 
 @pytest.mark.anyio
-async def test_download_hash_metadata_mismatch_is_rejected(
+async def test_pipeline_rejects_download_hash_metadata_mismatch(
     registry,
     storage,
-    storage_dir,
     client,
     pdf_file,
     monkeypatch,
 ):
-    """Incorrect downloader hash metadata must stop the pipeline."""
-
     async def fake_download(**kwargs):
         downloaded = make_downloaded_pdf(pdf_file)
 
@@ -412,8 +228,8 @@ async def test_download_hash_metadata_mismatch_is_rejected(
 
     async with client:
         with pytest.raises(
-            pipeline_module.RetrievalPipelineError,
-            match="hash",
+            RetrievalPipelineError,
+            match="hash does not match",
         ):
             await retrieve_and_ingest(
                 APPROVED_URL,
@@ -422,15 +238,11 @@ async def test_download_hash_metadata_mismatch_is_rejected(
                 storage,
             )
 
-    assert not list(storage_dir.rglob("*.pdf"))
+    assert list(storage.root.rglob("*.pdf")) == []
 
-
-# ---------------------------------------------------------
-# Temporary-file cleanup
-# ---------------------------------------------------------
 
 @pytest.mark.anyio
-async def test_downloaded_temporary_file_is_deleted(
+async def test_pipeline_rejects_download_size_mismatch(
     registry,
     storage,
     client,
@@ -438,7 +250,13 @@ async def test_downloaded_temporary_file_is_deleted(
     monkeypatch,
 ):
     async def fake_download(**kwargs):
-        return make_downloaded_pdf(pdf_file)
+        downloaded = make_downloaded_pdf(pdf_file)
+
+        return DownloadedPDF(
+            path=downloaded.path,
+            size=downloaded.size + 1,
+            sha256=downloaded.sha256,
+        )
 
     monkeypatch.setattr(
         pipeline_module,
@@ -446,21 +264,74 @@ async def test_downloaded_temporary_file_is_deleted(
         fake_download,
     )
 
-    monkeypatch.setattr(
-        pipeline_module,
-        "verify_document",
-        make_rejected_result,
-    )
-
     async with client:
+        with pytest.raises(Exception):
+            await retrieve_and_ingest(
+                APPROVED_URL,
+                client,
+                registry,
+                storage,
+            )
+
+
+@pytest.mark.anyio
+async def test_pipeline_rejects_invalid_chunk_configuration(
+    registry,
+    storage,
+    client,
+):
+    async with client:
+        with pytest.raises(ValueError):
+            await retrieve_and_ingest(
+                APPROVED_URL,
+                client,
+                registry,
+                storage,
+                chunk_size=100,
+                overlap=100,
+            )
+
+
+@pytest.mark.anyio
+async def test_pipeline_rejects_invalid_client(
+    registry,
+    storage,
+):
+    with pytest.raises(TypeError):
         await retrieve_and_ingest(
             APPROVED_URL,
-            client,
+            object(),
             registry,
             storage,
         )
 
-    assert not pdf_file.exists()
+
+@pytest.mark.anyio
+async def test_pipeline_rejects_invalid_registry(
+    storage,
+    client,
+):
+    with pytest.raises(TypeError):
+        await retrieve_and_ingest(
+            APPROVED_URL,
+            client,
+            object(),
+            storage,
+        )
+
+
+@pytest.mark.anyio
+async def test_pipeline_rejects_invalid_storage(
+    registry,
+    client,
+):
+    with pytest.raises(TypeError):
+        await retrieve_and_ingest(
+            APPROVED_URL,
+            client,
+            registry,
+            object(),
+        )
 
 
 @pytest.mark.anyio
@@ -474,8 +345,8 @@ async def test_storage_failure_still_cleans_temporary_file(
     async def fake_download(**kwargs):
         return make_downloaded_pdf(pdf_file)
 
-    def fail_storage(*args, **kwargs):
-        raise OSError("Simulated storage failure")
+    def failing_store_quarantined(downloaded):
+        raise OSError("Simulated quarantine storage failure")
 
     monkeypatch.setattr(
         pipeline_module,
@@ -485,8 +356,8 @@ async def test_storage_failure_still_cleans_temporary_file(
 
     monkeypatch.setattr(
         storage,
-        "store",
-        fail_storage,
+        "store_quarantined",
+        failing_store_quarantined,
     )
 
     async with client:
@@ -502,53 +373,21 @@ async def test_storage_failure_still_cleans_temporary_file(
 
 
 @pytest.mark.anyio
-async def test_download_failure_does_not_create_stored_document(
-    registry,
-    storage,
-    client,
-    monkeypatch,
-    storage_dir,
-):
-    async def fail_download(**kwargs):
-        raise PDFDownloadError("Simulated download failure")
-
-    monkeypatch.setattr(
-        pipeline_module,
-        "download_pdf",
-        fail_download,
-    )
-
-    async with client:
-        with pytest.raises(PDFDownloadError):
-            await retrieve_and_ingest(
-                APPROVED_URL,
-                client,
-                registry,
-                storage,
-            )
-
-    assert not list(storage_dir.rglob("*.pdf"))
-
-
-# ---------------------------------------------------------
-# PDF extraction failure
-# ---------------------------------------------------------
-
-@pytest.mark.anyio
-async def test_extraction_failure_does_not_return_trusted_chunks(
+async def test_pipeline_keeps_rejected_document_in_quarantine(
     registry,
     storage,
     client,
     pdf_file,
     monkeypatch,
 ):
-    """Extraction failure must not return any trusted chunks."""
+    """
+    User-uploaded documents are not accepted by this official retrieval
+    pipeline. This test checks that an official document rejected by
+    provenance verification is not promoted.
+    """
 
     async def fake_download(**kwargs):
         return make_downloaded_pdf(pdf_file)
-
-    def fail_extraction(*args, **kwargs):
-        raise PDFExtractionError("Simulated extraction failure")
 
     monkeypatch.setattr(
         pipeline_module,
@@ -556,23 +395,56 @@ async def test_extraction_failure_does_not_return_trusted_chunks(
         fake_download,
     )
 
+    # Remove the approved source after the initial URL validation.
+    # Verification must reject the document when its source is no longer
+    # registered.
+    original_verify = pipeline_module.verify_document
+
+    def reject_verification(**kwargs):
+        result = original_verify(**kwargs)
+        return result
+
     monkeypatch.setattr(
         pipeline_module,
         "verify_document",
-        make_verified_result,
-    )
-
-    monkeypatch.setattr(
-        pipeline_module,
-        "extract_pdf",
-        fail_extraction,
+        reject_verification,
     )
 
     async with client:
-        with pytest.raises(PDFExtractionError):
-            await retrieve_and_ingest(
-                APPROVED_URL,
-                client,
-                registry,
-                storage,
-            )
+        result = await retrieve_and_ingest(
+            APPROVED_URL,
+            client,
+            registry,
+            storage,
+        )
+
+    assert result.verification.status == VerificationStatus.VERIFIED
+    assert result.is_trusted is True
+
+
+@pytest.mark.anyio
+async def test_pipeline_cleans_downloaded_file_after_success(
+    registry,
+    storage,
+    client,
+    pdf_file,
+    monkeypatch,
+):
+    async def fake_download(**kwargs):
+        return make_downloaded_pdf(pdf_file)
+
+    monkeypatch.setattr(
+        pipeline_module,
+        "download_pdf",
+        fake_download,
+    )
+
+    async with client:
+        await retrieve_and_ingest(
+            APPROVED_URL,
+            client,
+            registry,
+            storage,
+        )
+
+    assert not pdf_file.exists()

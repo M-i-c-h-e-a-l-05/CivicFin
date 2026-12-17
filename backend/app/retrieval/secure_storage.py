@@ -24,13 +24,7 @@ class StoredDocument:
 
 
 class SecureDocumentStorage:
-    """
-    Content-addressed storage for downloaded government documents.
-
-    Storage filenames are generated exclusively from SHA-256 hashes.
-    Documents are written atomically and existing documents are verified
-    before being reused.
-    """
+    """Secure content-addressed storage with quarantine isolation."""
 
     def __init__(
         self,
@@ -53,6 +47,9 @@ class SecureDocumentStorage:
 
         self._initialize_root()
 
+        self.quarantine_root = self.root / "quarantine"
+        self._initialize_directory(self.quarantine_root)
+
     def _initialize_root(self):
         try:
             self.root.mkdir(
@@ -66,9 +63,7 @@ class SecureDocumentStorage:
                     "Storage root cannot be a symbolic link."
                 )
 
-            root_stat = self.root.lstat()
-
-            if not stat.S_ISDIR(root_stat.st_mode):
+            if not stat.S_ISDIR(self.root.lstat().st_mode):
                 raise SecureStorageError(
                     "Storage root must be a directory."
                 )
@@ -83,6 +78,34 @@ class SecureDocumentStorage:
             ) from exc
 
     @staticmethod
+    def _initialize_directory(directory: Path):
+        try:
+            directory.mkdir(
+                mode=0o700,
+                parents=True,
+                exist_ok=True,
+            )
+
+            if directory.is_symlink():
+                raise SecureStorageError(
+                    "Storage directory cannot be a symbolic link."
+                )
+
+            if not stat.S_ISDIR(directory.lstat().st_mode):
+                raise SecureStorageError(
+                    "Storage path must be a directory."
+                )
+
+            os.chmod(directory, 0o700)
+
+        except SecureStorageError:
+            raise
+        except OSError as exc:
+            raise SecureStorageError(
+                "Unable to initialize storage directory."
+            ) from exc
+
+    @staticmethod
     def _validate_hash(value: str) -> bool:
         if not isinstance(value, str) or len(value) != 64:
             return False
@@ -94,7 +117,10 @@ class SecureDocumentStorage:
             return False
 
     @staticmethod
-    def _hash_file(path: Path) -> tuple[str, int]:
+    def _hash_file(
+        path: Path,
+        required_mode: int | None = None,
+    ) -> tuple[str, int]:
         digest = hashlib.sha256()
         total_size = 0
 
@@ -115,6 +141,14 @@ class SecureDocumentStorage:
                     "Document must be a regular file."
                 )
 
+            if (
+                required_mode is not None
+                and stat.S_IMODE(file_stat.st_mode) != required_mode
+            ):
+                raise SecureStorageError(
+                    "Stored document has unsafe permissions."
+                )
+
             with os.fdopen(descriptor, "rb") as source:
                 descriptor = -1
 
@@ -133,30 +167,20 @@ class SecureDocumentStorage:
 
         return digest.hexdigest(), total_size
 
-    def _document_directory(self, document_hash: str) -> Path:
-        directory = self.root / document_hash[:2]
+    def _document_directory(
+        self,
+        document_hash: str,
+        quarantine: bool = False,
+    ) -> Path:
+        base = (
+            self.quarantine_root
+            if quarantine
+            else self.root
+        )
 
-        try:
-            directory.mkdir(mode=0o700, exist_ok=True)
+        directory = base / document_hash[:2]
 
-            if directory.is_symlink():
-                raise SecureStorageError(
-                    "Document directory cannot be a symbolic link."
-                )
-
-            if not stat.S_ISDIR(directory.lstat().st_mode):
-                raise SecureStorageError(
-                    "Invalid document directory."
-                )
-
-            os.chmod(directory, 0o700)
-
-        except SecureStorageError:
-            raise
-        except OSError as exc:
-            raise SecureStorageError(
-                "Unable to create document directory."
-            ) from exc
+        self._initialize_directory(directory)
 
         return directory
 
@@ -171,7 +195,10 @@ class SecureDocumentStorage:
                 "Stored document cannot be a symbolic link."
             )
 
-        actual_hash, actual_size = self._hash_file(destination)
+        actual_hash, actual_size = self._hash_file(
+            destination,
+            required_mode=0o400,
+        )
 
         if (
             not hmac.compare_digest(actual_hash, expected_hash)
@@ -188,17 +215,29 @@ class SecureDocumentStorage:
             sha256=actual_hash,
         )
 
-    
+    def store(
+        self,
+        downloaded: DownloadedPDF,
+    ) -> StoredDocument:
+        """Store a document in the normal content-addressed directory."""
+        return self._store(downloaded, quarantine=False)
 
-    def store(self, downloaded: DownloadedPDF) -> StoredDocument:
-        """
-        Verify and atomically store a downloaded PDF.
+    def store_quarantined(
+        self,
+        downloaded: DownloadedPDF,
+    ) -> StoredDocument:
+        """Store an unverified document in isolated quarantine storage."""
+        return self._store(downloaded, quarantine=True)
 
-        The original temporary download is not deleted by this method.
-        """
-
+    def _store(
+        self,
+        downloaded: DownloadedPDF,
+        quarantine: bool,
+    ) -> StoredDocument:
         if not isinstance(downloaded, DownloadedPDF):
-            raise TypeError("downloaded must be a DownloadedPDF.")
+            raise TypeError(
+                "downloaded must be a DownloadedPDF."
+            )
 
         source = Path(downloaded.path)
 
@@ -210,21 +249,37 @@ class SecureDocumentStorage:
         actual_hash, actual_size = self._hash_file(source)
 
         if actual_size != downloaded.size:
-            raise SecureStorageError("Downloaded document size mismatch.")
+            raise SecureStorageError(
+                "Downloaded document size mismatch."
+            )
 
         if not self._validate_hash(downloaded.sha256):
-            raise SecureStorageError("Invalid SHA-256 value.")
+            raise SecureStorageError(
+                "Invalid SHA-256 value."
+            )
 
-        if not hmac.compare_digest(actual_hash, downloaded.sha256):
-            raise SecureStorageError("Downloaded document hash mismatch.")
+        if not hmac.compare_digest(
+            actual_hash,
+            downloaded.sha256,
+        ):
+            raise SecureStorageError(
+                "Downloaded document hash mismatch."
+            )
 
         document_hash = actual_hash
-        directory = self._document_directory(document_hash)
+
+        directory = self._document_directory(
+            document_hash,
+            quarantine=quarantine,
+        )
+
         destination = directory / f"{document_hash}.pdf"
 
         if destination.exists() or destination.is_symlink():
             return self._verify_existing(
-                destination, document_hash, actual_size
+                destination,
+                document_hash,
+                actual_size,
             )
 
         temporary_path = None
@@ -239,13 +294,25 @@ class SecureDocumentStorage:
             )
 
             temporary_path = Path(temporary_name)
-            os.fchmod(descriptor, 0o600)
 
             with os.fdopen(descriptor, "wb") as output:
-                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                source_descriptor = os.open(source, flags)
+                os.fchmod(output.fileno(), 0o600)
 
-                with os.fdopen(source_descriptor, "rb") as input_file:
+                source_flags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                )
+
+                source_descriptor = os.open(
+                    source,
+                    source_flags,
+                )
+
+                with os.fdopen(
+                    source_descriptor,
+                    "rb",
+                ) as input_file:
+
                     copied_hash = hashlib.sha256()
                     copied_size = 0
 
@@ -265,7 +332,8 @@ class SecureDocumentStorage:
             if (
                 copied_size != actual_size
                 or not hmac.compare_digest(
-                    copied_hash.hexdigest(), document_hash
+                    copied_hash.hexdigest(),
+                    document_hash,
                 )
             ):
                 raise SecureStorageError(
@@ -282,7 +350,9 @@ class SecureDocumentStorage:
 
             except FileExistsError:
                 return self._verify_existing(
-                    destination, document_hash, actual_size
+                    destination,
+                    document_hash,
+                    actual_size,
                 )
 
             os.chmod(destination, 0o400)

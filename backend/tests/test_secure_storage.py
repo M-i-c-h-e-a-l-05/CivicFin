@@ -348,3 +348,44 @@ def test_removes_destination_when_final_chmod_fails(
     assert not destination.exists()
     assert not list(destination.parent.glob(".civicfin_*.tmp"))
 
+
+def test_existing_document_with_unsafe_permissions_is_rejected(
+    storage,
+    downloaded_pdf,
+):
+    directory = storage.root / downloaded_pdf.sha256[:2]
+    directory.mkdir(parents=True)
+
+    destination = directory / f"{downloaded_pdf.sha256}.pdf"
+    destination.write_bytes(downloaded_pdf.path.read_bytes())
+    destination.chmod(0o644)
+
+    with pytest.raises(SecureStorageError):
+        storage.store(downloaded_pdf)
+
+
+def test_temporary_descriptor_closes_if_fchmod_fails(
+    storage,
+    downloaded_pdf,
+    monkeypatch,
+):
+    captured_descriptors = []
+
+    def fail_fchmod(descriptor, mode):
+        captured_descriptors.append(descriptor)
+        raise OSError("Simulated permission failure")
+
+    monkeypatch.setattr(os, "fchmod", fail_fchmod)
+
+    with pytest.raises(SecureStorageError):
+        storage.store(downloaded_pdf)
+
+    assert len(captured_descriptors) == 1
+
+    with pytest.raises(OSError):
+        os.fstat(captured_descriptors[0])
+
+    temporary_files = list(
+        storage.root.rglob(".civicfin_*.tmp")
+    )
+    assert temporary_files == []

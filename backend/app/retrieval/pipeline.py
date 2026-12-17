@@ -1,6 +1,7 @@
 
 import hmac
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from backend.app.ingestion.chunker import (
@@ -30,19 +31,13 @@ from backend.app.verification.models import (
 from backend.app.verification.provenance import (
     ProvenanceRecord,
     calculate_file_hash,
-    create_provenance_record,
 )
 from backend.app.verification.source_registry import SourceRegistry
 from backend.app.verification.verifier import verify_document
-from datetime import datetime, timezone
 
-from backend.app.verification.provenance import (
-    ProvenanceRecord,
-    calculate_file_hash,
-)
 
 class RetrievalPipelineError(Exception):
-    """Raised when retrieval or integrity validation fails."""
+    """Raised when secure retrieval or ingestion fails."""
 
 
 @dataclass(frozen=True)
@@ -69,20 +64,11 @@ async def retrieve_and_ingest(
     temp_dir: str | Path | None = None,
 ) -> RetrievalResult:
     """
-    Retrieve an approved government PDF and process it securely.
+    Retrieve, quarantine, verify, and ingest an approved government PDF.
 
-    Trust is established using:
-    1. Approved source URL validation.
-    2. Secure PDF download.
-    3. Download hash verification.
-    4. Secure storage.
-    5. Comparison of original and stored file contents.
-    6. Source provenance verification.
-    7. PDF extraction and chunking.
-
-    Only verified documents produce trusted chunks.
-
-    The caller owns the SafeHTTPClient lifecycle.
+    Unverified documents remain in quarantine. Only documents that pass
+    provenance and integrity verification are copied into trusted storage
+    and extracted into verified chunks.
     """
 
     if not isinstance(client, SafeHTTPClient):
@@ -92,9 +78,7 @@ async def retrieve_and_ingest(
         raise TypeError("registry must be a SourceRegistry.")
 
     if not isinstance(storage, SecureDocumentStorage):
-        raise TypeError(
-            "storage must be a SecureDocumentStorage."
-        )
+        raise TypeError("storage must be a SecureDocumentStorage.")
 
     if (
         not isinstance(chunk_size, int)
@@ -107,21 +91,18 @@ async def retrieve_and_ingest(
     ):
         raise ValueError("Invalid chunking configuration.")
 
-    # 1. Validate the URL before making a network request.
     source = validate_source_url(url, registry)
-
     downloaded: DownloadedPDF | None = None
 
     try:
-        # 2. Download the PDF.
+        # 1. Download from the approved source.
         downloaded = await download_pdf(
             client=client,
             url=url,
             temp_dir=temp_dir,
         )
 
-        # 3. Recalculate the original download hash.
-        # Do not rely exclusively on metadata supplied by the downloader.
+        # 2. Independently calculate the downloaded file hash.
         original_hash = calculate_file_hash(downloaded.path)
 
         if not hmac.compare_digest(
@@ -132,14 +113,12 @@ async def retrieve_and_ingest(
                 "Downloaded PDF hash does not match download metadata."
             )
 
-        # 4. Store the document.
-        stored = storage.store(downloaded)
+        # 3. Store the file in quarantine before verification.
+        quarantined = storage.store_quarantined(downloaded)
 
-        # 5. Create provenance from the ORIGINAL downloaded file.
-        # This is critical: never establish the expected hash from the
-        # stored copy that is about to be verified.
+        # 4. Build provenance using the original download hash.
         provenance = ProvenanceRecord(
-            document_id=stored.document_id,
+            document_id=quarantined.document_id,
             channel=DocumentChannel.OFFICIAL_RETRIEVAL,
             original_filename="government-document.pdf",
             file_hash=original_hash,
@@ -149,53 +128,82 @@ async def retrieve_and_ingest(
             final_url=url,
         )
 
-        # 6. Verify the stored copy against original-download provenance.
+        # 5. Verify the quarantined copy.
         verification = verify_document(
             provenance=provenance,
-            file_path=stored.path,
+            file_path=quarantined.path,
             registry=registry,
         )
 
-        # 7. Do not extract or create chunks unless verification succeeds.
+        # 6. Rejected documents stay in quarantine.
         if verification.status != VerificationStatus.VERIFIED:
             return RetrievalResult(
                 source=source,
-                stored_document=stored,
+                stored_document=quarantined,
                 provenance=provenance,
                 verification=verification,
                 extracted_document=None,
                 chunks=(),
             )
 
-        # 8. Extract the verified stored PDF.
-        extracted = extract_pdf(stored.path)
+        # 7. Recheck the quarantined file immediately before promotion.
+        quarantine_hash = calculate_file_hash(quarantined.path)
 
-        extracted.verification_status = (
-            VerificationStatus.VERIFIED.value
+        if not hmac.compare_digest(
+            quarantine_hash,
+            original_hash,
+        ):
+            raise RetrievalPipelineError(
+                "Quarantined document changed after verification."
+            )
+
+        # 8. Promote the verified document into trusted storage.
+        trusted_download = DownloadedPDF(
+            path=quarantined.path,
+            size=quarantined.size,
+            sha256=quarantined.sha256,
         )
 
-        # 9. Chunk the extracted document.
+        trusted_document = storage.store(trusted_download)
+
+        # 9. Confirm the trusted copy matches the verified bytes.
+        trusted_hash = calculate_file_hash(trusted_document.path)
+
+        if not hmac.compare_digest(
+            trusted_hash,
+            original_hash,
+        ):
+            raise RetrievalPipelineError(
+                "Trusted document failed post-promotion integrity validation."
+            )
+
+        # 10. Extract only from the trusted stored copy.
+        extracted = extract_pdf(trusted_document.path)
+        extracted.verification_status = VerificationStatus.VERIFIED.value
+
+        # 11. Create chunks only after successful verification.
         chunks = chunk_document(
             extracted,
             chunk_size=chunk_size,
             overlap=overlap,
         )
 
-        # 10. Preserve the verification state on every chunk.
         for chunk in chunks:
-            chunk.verification_status = (
-                VerificationStatus.VERIFIED.value
-            )
+            chunk.verification_status = VerificationStatus.VERIFIED.value
 
         return RetrievalResult(
             source=source,
-            stored_document=stored,
+            stored_document=trusted_document,
             provenance=provenance,
             verification=verification,
             extracted_document=extracted,
             chunks=tuple(chunks),
         )
+
     finally:
-        # 11. Remove the temporary download on success or failure.
+        # Remove the temporary download; retain quarantine separately.
         if downloaded is not None:
-            downloaded.path.unlink(missing_ok=True)
+            try:
+                downloaded.path.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
