@@ -1,0 +1,37 @@
+# Python environments
+venv/
+env/
+.venv/
+civicfin_env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+
+# Logs
+*.log
+
+# ML models and generated data
+models/
+data/raw/
+data/processed/
+*.faiss
+*.index
+
+# Build outputs
+dist/
+build/
