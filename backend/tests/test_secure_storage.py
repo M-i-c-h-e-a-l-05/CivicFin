@@ -320,17 +320,15 @@ def test_removes_destination_when_final_chmod_fails(
     storage_root = tmp_path / "secure_storage"
     storage = SecureDocumentStorage(storage_root)
 
-    original_chmod = os.chmod
+    original_fchmod = os.fchmod
 
-    def failing_chmod(path, mode, *args, **kwargs):
-        if Path(path) == (
-            storage_root / document_hash[:2] / f"{document_hash}.pdf"
-        ):
+    def failing_chmod(descriptor, mode):
+        if mode == SecureDocumentStorage.STORED_FILE_MODE:
             raise OSError("Simulated final permission failure")
 
-        return original_chmod(path, mode, *args, **kwargs)
+        return original_fchmod(descriptor, mode)
 
-    monkeypatch.setattr(os, "chmod", failing_chmod)
+    monkeypatch.setattr(os, "fchmod", failing_chmod)
 
     downloaded = DownloadedPDF(
         path=source,

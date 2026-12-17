@@ -92,6 +92,10 @@ class SourceRegistry:
     def get_source(self, source_id: str) -> SourceRecord | None:
         return self._sources.get(source_id)
 
+    def list_sources(self) -> tuple[SourceRecord, ...]:
+        """Return an immutable snapshot of the active approved sources."""
+        return tuple(self._sources.values())
+
     def find_source_by_url(self, url: str) -> SourceRecord | None:
         try:
             parsed = urlsplit(url)
