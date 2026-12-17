@@ -1,31 +1,66 @@
 # CivicFin
 
-CivicFin is a source-verified RAG assistant designed to provide reliable
-information about Indian government and financial services.
+CivicFin is an early source-verified financial information platform for Indian public financial documents. Its current backend supports account registration and login, quarantined PDF uploads, approved-source PDF retrieval, verification metadata, verified-text search, and an extractive evidence response. It is not yet a complete RAG or production deployment.
 
-## Project Goals
+## Repository status
 
-- Retrieve information from trusted sources.
-- Provide verifiable citations and supporting evidence.
-- Detect potentially unreliable or conflicting information.
-- Protect the system against prompt injection and malicious documents.
-- Maintain transparency and auditability.
+- `feature/secure-retrieval` contains the secure ingestion foundation and initial API.
+- `feature/frontend-development` supplied the React/Vite UI, now integrated into this branch and connected for accounts, documents, dashboard statistics, source listing, evidence search, and assistant queries.
+- Reports, document review/approval, user roles, expiry handling, semantic embeddings, FAISS, LLM answer generation, conflict detection, and persistent settings remain unimplemented.
+- The frontend has no production mock data in the connected flows. Reports and settings show explicit unavailable states.
 
-## Technology Stack
+## Backend setup
 
-- Python
-- FastAPI
-- PyTorch
-- Sentence Transformers
-- FAISS
-- SQLite
+Use Python 3.11 or newer, create a virtual environment, then install dependencies:
 
-## Development
+```sh
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+```
 
-Activate the project virtual environment:
+Set a unique random `JWT_SECRET_KEY` before use. Configure paths for `DATABASE_PATH`, `CIVICFIN_DATA_DIR`, and `DOCUMENT_STORAGE_PATH`. The SQLite database schema initializes on startup; migrations are not yet provided. Start the API with:
 
-    source civicfin_env/bin/activate
+```sh
+uvicorn backend.app.main:app --reload
+```
 
-## Security
+Health check: `GET /health`. OpenAPI docs are available at `/docs` in development.
 
-Never commit API keys, passwords, access tokens, or environment files.
+Approved sources are configured by an administrator through the `CIVICFIN_SOURCES_JSON` environment variable, as a JSON array of `SourceRecord` fields, for example:
+
+```json
+[{"source_id":"rbi","publisher":"Reserve Bank of India","domains":["rbi.org.in"],"jurisdiction":"India","description":"Official RBI website","active":true}]
+```
+
+Each configured domain should be reviewed before activation. A source domain alone does not establish the authenticity or current applicability of every document it hosts.
+
+## Frontend setup
+
+Use Node.js 22 or newer:
+
+```sh
+cd frontend
+npm ci
+npm run dev
+```
+
+Set `VITE_API_BASE_URL` when the API is not served from the same origin. Build and lint with `npm run build` and `npm run lint`.
+
+## Tests
+
+From the repository root:
+
+```sh
+pytest -q
+```
+
+## Security boundaries and known limitations
+
+- User uploads are quarantined. Upload metadata and hashes do not prove publisher authenticity.
+- Only documents verified through approved-source retrieval enter the current verified chunk search.
+- Retrieved text is returned extractively; there is no LLM generation or contradiction evaluator yet.
+- Bearer tokens use a custom HMAC format and are stored by the frontend in browser local storage. This is a prototype security tradeoff; production should use a reviewed auth library and secure, HttpOnly cookie sessions or equivalent controls.
+- The current SQLite layer has no migration runner, role model, rate limiting, or backup tooling.
+- No claim of OWASP compliance is made.

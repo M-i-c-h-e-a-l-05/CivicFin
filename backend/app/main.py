@@ -43,7 +43,12 @@ def configured_registry() -> SourceRegistry:
 
 
 REGISTRY = configured_registry()
-TOKEN_SECRET = os.getenv("JWT_SECRET_KEY") or secrets.token_urlsafe(48)
+TOKEN_SECRET = os.getenv("JWT_SECRET_KEY", "")
+if os.getenv("APP_ENV", "development").lower() == "production":
+    if len(TOKEN_SECRET.encode()) < 32 or TOKEN_SECRET.startswith("replace-"):
+        raise RuntimeError("Production requires JWT_SECRET_KEY with at least 32 bytes")
+elif not TOKEN_SECRET:
+    TOKEN_SECRET = secrets.token_urlsafe(48)
 app = FastAPI(title="CivicFin", version="0.1.0")
 
 
@@ -155,6 +160,16 @@ async def list_documents(user_id: int = Depends(current_user)) -> list[dict]:
     with DATABASE.connect() as db:
         rows = db.execute("SELECT id,filename,sha256,size,status,created_at FROM documents WHERE owner_id=? ORDER BY created_at DESC", (user_id,)).fetchall()
     return [dict(row) for row in rows]
+
+
+@app.get("/api/dashboard/stats")
+async def dashboard_stats(user_id: int = Depends(current_user)) -> dict:
+    with DATABASE.connect() as db:
+        counts = db.execute("SELECT status,COUNT(*) AS count FROM documents WHERE owner_id=? GROUP BY status", (user_id,)).fetchall()
+        totals = {row["status"]: row["count"] for row in counts}
+        recent = db.execute("SELECT id,filename,status,created_at FROM documents WHERE owner_id=? ORDER BY created_at DESC LIMIT 5", (user_id,)).fetchall()
+        query_count = db.execute("SELECT COUNT(*) FROM queries WHERE user_id=?", (user_id,)).fetchone()[0]
+    return {"documents": sum(totals.values()), "by_status": totals, "queries": query_count, "active_sources": len(REGISTRY.list_sources()), "recent_documents": [dict(item) for item in recent]}
 
 
 @app.get("/api/sources")
