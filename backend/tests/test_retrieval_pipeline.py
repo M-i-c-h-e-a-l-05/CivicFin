@@ -125,6 +125,39 @@ async def test_successful_retrieval_and_ingestion(
 
 
 @pytest.mark.anyio
+async def test_retrieving_same_pdf_twice_uses_distinct_record_and_chunk_ids(
+    registry,
+    storage,
+    client,
+    tmp_path,
+    monkeypatch,
+):
+    downloads = 0
+    source_pdf = create_pdf(tmp_path / "source.pdf")
+    source_bytes = source_pdf.read_bytes()
+
+    async def fake_download(**kwargs):
+        nonlocal downloads
+        path = tmp_path / f"repeat-{downloads}.pdf"
+        path.write_bytes(source_bytes)
+        downloads += 1
+        return make_downloaded_pdf(path)
+
+    monkeypatch.setattr(pipeline_module, "download_pdf", fake_download)
+
+    async with client:
+        first = await retrieve_and_ingest(APPROVED_URL, client, registry, storage)
+        second = await retrieve_and_ingest(APPROVED_URL, client, registry, storage)
+
+    assert first.provenance.file_hash == second.provenance.file_hash
+    assert first.provenance.document_id != second.provenance.document_id
+    assert first.stored_document.path == second.stored_document.path
+    assert first.chunks[0].chunk_id != second.chunks[0].chunk_id
+    assert all(chunk.document_id == first.provenance.document_id for chunk in first.chunks)
+    assert all(chunk.document_id == second.provenance.document_id for chunk in second.chunks)
+
+
+@pytest.mark.anyio
 async def test_pipeline_rejects_unapproved_source(
     registry,
     storage,

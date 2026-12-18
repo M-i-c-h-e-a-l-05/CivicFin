@@ -259,4 +259,21 @@ class VerifiedVectorIndex:
                 (*chunk_ids, user_id, now),
             ).fetchall()
         records = {row["id"]: dict(row) for row in rows}
-        return [records[chunk_id] for chunk_id in chunk_ids if chunk_id in records][:limit]
+        # Repeated retrievals can create separate document records for the
+        # same content. Do not let duplicate passages crowd out distinct
+        # evidence in the top-k results.
+        results = []
+        seen_passages: set[str] = set()
+        for chunk_id in chunk_ids:
+            record = records.get(chunk_id)
+            if record is None:
+                continue
+            normalized_text = " ".join(record["text"].casefold().split())
+            passage_key = hashlib.sha256(normalized_text.encode("utf-8")).hexdigest()
+            if passage_key in seen_passages:
+                continue
+            seen_passages.add(passage_key)
+            results.append(record)
+            if len(results) >= limit:
+                break
+        return results

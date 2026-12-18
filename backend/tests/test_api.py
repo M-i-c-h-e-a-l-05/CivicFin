@@ -423,6 +423,34 @@ async def test_assistant_abstains_without_provider_and_binds_citations(tmp_path,
         assert malformed.json()["sufficient_evidence"] is False
         assert malformed.json()["generation_mode"] == "abstained"
 
+        class AbstainingProvider:
+            async def answer(self, question, passages):
+                return {"insufficient":True,"claims":[]}
+
+        monkeypatch.setattr(main, "ANSWER_PROVIDER", AbstainingProvider())
+        abstained = await client.post("/api/assistant/ask", json={"question":"What is the income limit?"}, headers={"X-CSRF-Token":client.cookies.get("civicfin_csrf")})
+        assert abstained.status_code == 200
+        assert abstained.json()["sufficient_evidence"] is False
+        assert abstained.json()["citations"] == []
+        assert "relevant support" in abstained.json()["answer"]
+        abstained_history = await client.get("/api/assistant/history")
+        assert abstained_history.json()[0]["generation_mode"] == "abstained"
+        assert abstained_history.json()[0]["citations"] == []
+
+        evidence["text"] = "Under the Scheme an amount of Rs.6000/- per year is released directly to eligible farmer families."
+
+        class MustNotGenerateClarification:
+            async def answer(self, *args):
+                raise AssertionError("A source-quoted clarification should not require the LLM")
+
+        monkeypatch.setattr(main, "ANSWER_PROVIDER", MustNotGenerateClarification())
+        clarified = await client.post("/api/assistant/ask", json={"question":"what is the yearly salary"}, headers={"X-CSRF-Token":client.cookies.get("civicfin_csrf")})
+        assert clarified.status_code == 200
+        assert clarified.json()["generation_mode"] == "clarification"
+        assert clarified.json()["sufficient_evidence"] is False
+        assert "Rs.6000/- per year" in clarified.json()["answer"]
+        assert clarified.json()["citations"][0]["chunk_id"] == "doc:0"
+
 
 @pytest.mark.anyio
 async def test_assistant_abstains_when_current_sources_conflict(tmp_path, monkeypatch):

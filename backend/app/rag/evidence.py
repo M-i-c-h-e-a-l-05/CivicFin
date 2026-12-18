@@ -25,6 +25,8 @@ _STOP_WORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have", "in", "is", "it", "of", "on", "or", "that", "the", "their", "this", "to", "under", "was", "were", "will", "with", "applicant", "applicants",
 }
 _CRITICAL_TERMS = {"must", "should", "may", "can", "required", "optional", "eligible", "ineligible", "only", "all", "any", "minimum", "maximum", "least", "most", "not", "no", "never", "without", "neither", "nor", "exclude", "excluded", "exempt", "exemption"}
+_SALARY_QUESTION = re.compile(r"\b(?:salary|salaries|pay|earnings)\b", re.I)
+_YEARLY_AMOUNT = re.compile(r"\b(?:per\s+year|annually|annual)\b", re.I)
 _CONTEXT_FIELDS = (
     ("scheme", ("scheme_id", "scheme_name", "scheme")),
     ("issuer", ("issuer", "publisher", "source_id")),
@@ -286,6 +288,29 @@ def build_citations(passages: list[dict], sources: dict[str, dict]) -> list[dict
             "verification_status": "verified",
         })
     return citations
+
+
+def salary_question_clarification(question: str, passages: list[dict]) -> dict | None:
+    """Offer a cited clarification when evidence describes yearly benefits, not salary."""
+    if not isinstance(question, str) or not _SALARY_QUESTION.search(question):
+        return None
+    # If the evidence actually discusses salary/pay, leave interpretation to
+    # normal claim validation instead of relabeling it as scheme assistance.
+    if any(_SALARY_QUESTION.search(item.get("text", "")) for item in passages if isinstance(item.get("text"), str)):
+        return None
+    for item in passages:
+        text = item.get("text")
+        if not isinstance(text, str) or not isinstance(item.get("id"), str):
+            continue
+        sentences = re.split(r"(?<=[.!?])\s+", text)
+        candidate = next((sentence.strip() for sentence in sentences if _YEARLY_AMOUNT.search(sentence) and re.search(r"\b(?:scheme|assistance|support|benefit|released)\b", sentence, re.I)), None)
+        if candidate:
+            return {
+                "passage": candidate,
+                "chunk_id": item["id"],
+                "answer": f"The retrieved verified passages don’t establish a salary figure. They state: “{candidate}” Did you mean this scheme’s yearly assistance, or a person’s annual salary?",
+            }
+    return None
 
 
 def validate_generated_claims(result: dict, passages: list[dict], now: datetime | None = None) -> list[dict] | None:

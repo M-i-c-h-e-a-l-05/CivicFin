@@ -57,6 +57,17 @@ def test_corrupt_persistent_index_is_rebuilt(indexed_db, tmp_path):
     assert index.search(1, "eligibility")[0]["document_id"] == "doc-one"
 
 
+def test_semantic_search_deduplicates_retrieved_passage_text(indexed_db, tmp_path):
+    with indexed_db.connect() as db:
+        db.execute("INSERT INTO documents(id,owner_id,filename,sha256,size,status,storage_path,created_at) VALUES(?,?,?,?,?,?,?,?)", ("duplicate", 1, "duplicate.pdf", "c"*64, 1, "verified", "/unused", "now"))
+        db.execute("INSERT INTO document_chunks(id,document_id,chunk_index,text,start_page,end_page,page_numbers,verification_status) VALUES(?,?,?,?,?,?,?,?)", ("duplicate:0", "duplicate", 0, "scheme eligibility evidence for doc-one", 1, 1, "[1]", "verified"))
+
+    index = VerifiedVectorIndex(indexed_db, tmp_path / "indexes", "test-embedder", model=TinyEmbedder())
+    results = index.search(1, "eligibility", limit=5)
+    assert len(results) == 1
+    assert results[0]["text"] == "scheme eligibility evidence for doc-one"
+
+
 def test_incremental_index_only_embeds_new_verified_chunks(indexed_db, tmp_path):
     model = TinyEmbedder()
     index = VerifiedVectorIndex(indexed_db, tmp_path / "indexes", "test-embedder", model=model)

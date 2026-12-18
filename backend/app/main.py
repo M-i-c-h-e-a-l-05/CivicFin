@@ -32,7 +32,7 @@ from backend.app.ingestion.pdf_extractor import PDFExtractionError, extract_pdf
 from backend.app.ingestion.chunker import chunk_document
 from backend.app.rag.vector_index import VerifiedVectorIndex, VectorIndexError
 from backend.app.rag.provider import LLMProviderError, OpenAICompatibleProvider
-from backend.app.rag.evidence import build_citations, detect_conflicts, evidence_is_sufficient, validate_generated_claims
+from backend.app.rag.evidence import build_citations, detect_conflicts, evidence_is_sufficient, salary_question_clarification, validate_generated_claims
 import hmac
 from urllib.parse import quote
 
@@ -765,6 +765,18 @@ async def ask(question: Question, user_id: int = Depends(current_user)) -> dict:
             "citations": citations,
             "generation_mode": "conflict_abstention",
         })
+    clarification = salary_question_clarification(question.question, evidence)
+    if clarification:
+        citation = citation_by_chunk.get(clarification["chunk_id"])
+        if citation is not None:
+            return persist_answer(query_id, user_id, {
+                "answer": clarification["answer"],
+                "sufficient_evidence": False,
+                "conflict_detected": False,
+                "claims": [],
+                "citations": [citation],
+                "generation_mode": "clarification",
+            })
     if ANSWER_PROVIDER is None:
         return persist_answer(query_id, user_id, {
             "answer": "No configured answer-generation provider is available. I can’t determine whether these passages fully answer the question; the verified passages are shown for review.",
@@ -783,12 +795,15 @@ async def ask(question: Question, user_id: int = Depends(current_user)) -> dict:
     claims = validate_generated_claims(generated, evidence)
     if claims is None:
         return persist_answer(query_id, user_id, {
-            "answer": "The retrieved verified evidence is insufficient to establish a reliable answer. Please consult the cited passages or provide more specific details.",
+            "answer": "No retrieved passage could be validated as relevant support for a reliable answer. Add or retrieve a relevant verified document, then ask again.",
             "sufficient_evidence": False,
             "conflict_detected": bool(conflicts),
             "conflicts": conflicts,
             "claims": [],
-            "citations": citations,
+            # Retrieval candidates are not answer citations. In particular,
+            # do not present unrelated nearest-neighbor passages as evidence
+            # when the provider abstains or claim validation fails.
+            "citations": [],
             "generation_mode": "abstained",
         })
     resolved_claims = []
@@ -811,7 +826,7 @@ async def assistant_history(user_id: int = Depends(current_user), limit: int = 2
         rows = db.execute("SELECT q.id AS query_id,q.question,q.created_at AS queried_at,a.id AS answer_id,a.answer,a.sufficient_evidence,a.conflict_detected,a.generation_mode,a.created_at AS answered_at FROM queries q LEFT JOIN assistant_answers a ON a.query_id=q.id WHERE q.user_id=? ORDER BY q.id DESC LIMIT ?", (user_id, limit)).fetchall()
         results = [dict(row) for row in rows]
         for item in results:
-            if item["answer_id"] is None:
+            if item["answer_id"] is None or item["generation_mode"] in {"abstained", "citation_validation_failed"}:
                 item["citations"] = []
             else:
                 item["citations"] = [{**dict(citation), "pages": json.loads(citation["pages"])} for citation in db.execute("SELECT c.chunk_id,c.document_id,d.filename,c.pages,c.publisher,c.source_url,c.verification_status FROM citations c JOIN documents d ON d.id=c.document_id WHERE c.answer_id=? ORDER BY c.id", (item["answer_id"],)).fetchall()]

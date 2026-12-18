@@ -1,5 +1,6 @@
 
 import hmac
+import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -118,7 +119,10 @@ async def retrieve_and_ingest(
 
         # 4. Build provenance using the original download hash.
         provenance = ProvenanceRecord(
-            document_id=quarantined.document_id,
+            # Storage is content-addressed, but database records are not:
+            # the same verified PDF can be retrieved by multiple users or
+            # more than once. Keep the digest exclusively as integrity data.
+            document_id=secrets.token_hex(16),
             channel=DocumentChannel.OFFICIAL_RETRIEVAL,
             original_filename="government-document.pdf",
             file_hash=original_hash,
@@ -179,6 +183,9 @@ async def retrieve_and_ingest(
 
         # 10. Extract only from the trusted stored copy.
         extracted = extract_pdf(trusted_document.path)
+        # The extractor's ID is derived from the file hash. Chunks need the
+        # unique database document ID so identical PDFs do not collide.
+        extracted.document_id = provenance.document_id
         extracted.verification_status = VerificationStatus.VERIFIED.value
 
         # 11. Create chunks only after successful verification.

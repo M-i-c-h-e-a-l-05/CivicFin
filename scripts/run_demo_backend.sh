@@ -13,7 +13,13 @@ export DATABASE_PATH="${DATABASE_PATH:-${CIVICFIN_DATA_DIR}/civicfin.sqlite3}"
 export DOCUMENT_STORAGE_PATH="${DOCUMENT_STORAGE_PATH:-${CIVICFIN_DATA_DIR}/documents}"
 export FAISS_INDEX_DIR="${FAISS_INDEX_DIR:-${CIVICFIN_DATA_DIR}/indexes}"
 if [[ -z "${CIVICFIN_SOURCES_JSON:-}" ]]; then
-  export CIVICFIN_SOURCES_JSON='[{"source_id":"pm-kisan","publisher":"Ministry of Agriculture & Farmers Welfare, Government of India","domains":["pmkisan.gov.in","fw.pmkisan.gov.in"],"jurisdiction":"India","description":"Official PM-KISAN portal and its verified guidelines subdomain","active":true}]'
+  export CIVICFIN_SOURCES_JSON='[
+    {"source_id":"pm-kisan","publisher":"Ministry of Agriculture & Farmers Welfare, Government of India","domains":["pmkisan.gov.in","fw.pmkisan.gov.in"],"jurisdiction":"India","description":"Official PM-KISAN portal and guidelines subdomain","active":true},
+    {"source_id":"rbi","publisher":"Reserve Bank of India","domains":["rbi.org.in","www.rbi.org.in"],"jurisdiction":"India","description":"Official Reserve Bank of India website","active":true},
+    {"source_id":"sebi","publisher":"Securities and Exchange Board of India","domains":["www.sebi.gov.in"],"jurisdiction":"India","description":"Official SEBI website","active":true},
+    {"source_id":"dfs","publisher":"Department of Financial Services, Ministry of Finance, Government of India","domains":["www.financialservices.gov.in","www.pmjdy.gov.in","pmjdy.gov.in"],"jurisdiction":"India","description":"Official Department of Financial Services and PMJDY websites","active":true},
+    {"source_id":"pib","publisher":"Press Information Bureau, Government of India","domains":["www.pib.gov.in","static.pib.gov.in"],"jurisdiction":"India","description":"Official Government of India press releases and document repository","active":true}
+  ]'
 fi
 
 llm_values_set=0
@@ -42,7 +48,7 @@ fi
 
 echo "CivicFin demo API: http://127.0.0.1:8000"
 echo "Demo database and documents: ${CIVICFIN_DATA_DIR}"
-echo "Official source allowlist: PM-KISAN (pmkisan.gov.in)"
+echo "Approved publisher domains: PM-KISAN, RBI, SEBI, DFS and PIB"
 if [[ -n "${LLM_BASE_URL:-}" && -n "${LLM_API_KEY:-}" && -n "${LLM_MODEL:-}" ]]; then
   echo "Groq-compatible answer provider: enabled (credentials are not displayed)"
 else

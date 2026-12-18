@@ -4,6 +4,7 @@ from backend.app.rag.evidence import (
     build_citations,
     detect_conflicts,
     evidence_is_sufficient,
+    salary_question_clarification,
     validate_generated_claims,
 )
 
@@ -59,6 +60,17 @@ def test_claim_validation_requires_real_relevant_citation_and_direct_type():
     assert validate_generated_claims(direct_claim("Applicants must own three acres of land."), [passage()]) is None
     assert validate_generated_claims({"insufficient": True, "claims": [{"type":"direct", "text":"The limit is ₹2 lakh.", "citations":["doc:0"]}]}, [passage()]) is None
     assert validate_generated_claims({"claims": [{"type":"direct", "text":"The limit is ₹2 lakh.", "citations":["doc:0"]}]}, [passage()]) is None
+
+
+def test_salary_query_clarifies_against_verified_scheme_assistance_passage():
+    evidence = passage(text="Under the Scheme an amount of Rs.6000/- per year is released directly to eligible farmer families.")
+    result = salary_question_clarification("what is the yearly salary", [evidence])
+    assert result["chunk_id"] == "doc:0"
+    assert "salary figure" in result["answer"]
+    assert "Rs.6000/- per year" in result["passage"]
+    assert salary_question_clarification("what is the yearly benefit", [evidence]) is None
+    actual_salary = passage(text="The salary is ₹30,000 per month.")
+    assert salary_question_clarification("what is the yearly salary", [evidence, actual_salary]) is None
 
 
 def test_claim_validation_rejects_expired_revoked_and_inaccurate_citation_pages():
