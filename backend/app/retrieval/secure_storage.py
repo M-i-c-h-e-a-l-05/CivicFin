@@ -340,6 +340,50 @@ class SecureDocumentStorage:
 
         return self._store(downloaded, quarantine=True)
 
+    def read(self, document_hash: str, quarantine: bool = False) -> bytes:
+        """Read and revalidate a content-addressed document without following symlinks."""
+        if not self._validate_hash(document_hash):
+            raise SecureStorageError("Invalid document identifier.")
+        directory = (self.quarantine_root if quarantine else self.root) / document_hash[:2]
+        directory_descriptor = self._open_directory(directory, create=False)
+        try:
+            descriptor = os.open(f"{document_hash}.pdf", self._file_flags(), dir_fd=directory_descriptor)
+            try:
+                actual_hash, _ = self._hash_descriptor(descriptor)
+                if not hmac.compare_digest(actual_hash, document_hash):
+                    raise SecureStorageError("Stored document failed integrity validation.")
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                with os.fdopen(os.dup(descriptor), "rb") as source:
+                    return source.read()
+            finally:
+                os.close(descriptor)
+        except OSError as exc:
+            raise SecureStorageError("Unable to safely read stored document.") from exc
+        finally:
+            os.close(directory_descriptor)
+
+    def delete(self, document_hash: str, quarantine: bool = False) -> None:
+        """Unlink one content-addressed file through its validated directory descriptor."""
+        if not self._validate_hash(document_hash):
+            raise SecureStorageError("Invalid document identifier.")
+        directory = (self.quarantine_root if quarantine else self.root) / document_hash[:2]
+        directory_descriptor = self._open_directory(directory, create=False)
+        try:
+            name = f"{document_hash}.pdf"
+            descriptor = os.open(name, self._file_flags(), dir_fd=directory_descriptor)
+            try:
+                actual_hash, _ = self._hash_descriptor(descriptor)
+                if not hmac.compare_digest(actual_hash, document_hash):
+                    raise SecureStorageError("Stored document failed integrity validation.")
+            finally:
+                os.close(descriptor)
+            os.unlink(name, dir_fd=directory_descriptor)
+            os.fsync(directory_descriptor)
+        except OSError as exc:
+            raise SecureStorageError("Unable to safely delete stored document.") from exc
+        finally:
+            os.close(directory_descriptor)
+
     def _store(
         self,
         downloaded: DownloadedPDF,

@@ -284,6 +284,14 @@ def test_source_download_is_preserved(storage, downloaded_pdf):
     assert downloaded_pdf.path.read_bytes() == original_content
 
 
+def test_secure_read_revalidates_content_and_delete_removes_file(storage, downloaded_pdf):
+    stored = storage.store_quarantined(downloaded_pdf)
+    assert storage.read(stored.sha256, quarantine=True) == downloaded_pdf.path.read_bytes()
+    storage.delete(stored.sha256, quarantine=True)
+    with pytest.raises(SecureStorageError):
+        storage.read(stored.sha256, quarantine=True)
+
+
 def test_storage_rejects_directory_as_source(storage, tmp_path):
     directory = tmp_path / "not_a_file"
     directory.mkdir()

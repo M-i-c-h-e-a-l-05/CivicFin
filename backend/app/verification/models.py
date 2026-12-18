@@ -14,6 +14,7 @@ class VerificationStatus(str, Enum):
     REJECTED = "rejected"
     QUARANTINED = "quarantined"
     EXPIRED = "expired"
+    REVOKED = "revoked"
 
 
 @dataclass(frozen=True)

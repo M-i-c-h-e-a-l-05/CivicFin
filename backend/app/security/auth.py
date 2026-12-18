@@ -1,48 +1,58 @@
-"""Password hashing and short-lived bearer tokens using the Python stdlib."""
-import base64
+"""Password hashing and opaque, revocable browser sessions."""
+from __future__ import annotations
+
 import hashlib
 import hmac
-import json
-import os
-import time
+import base64
+import secrets
+from datetime import datetime, timedelta, timezone
+
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 
 
-def _b64(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+PASSWORD_HASHER = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2)
+SESSION_LIFETIME = timedelta(minutes=30)
 
 
 def hash_password(password: str) -> str:
-    salt = os.urandom(16)
-    digest = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
-    return f"scrypt${_b64(salt)}${_b64(digest)}"
+    return PASSWORD_HASHER.hash(password)
 
 
 def verify_password(password: str, encoded: str) -> bool:
-    try:
-        scheme, salt, expected = encoded.split("$")
-        if scheme != "scrypt":
+    if encoded.startswith("scrypt$"):
+        try:
+            _, salt, expected = encoded.split("$")
+            actual = hashlib.scrypt(password.encode(), salt=base64.urlsafe_b64decode(salt + "=="), n=2**14, r=8, p=1)
+            return hmac.compare_digest(base64.urlsafe_b64encode(actual).rstrip(b"=").decode("ascii"), expected)
+        except (ValueError, TypeError):
             return False
-        actual = hashlib.scrypt(password.encode(), salt=base64.urlsafe_b64decode(salt + "=="), n=2**14, r=8, p=1)
-        return hmac.compare_digest(_b64(actual), expected)
-    except (ValueError, TypeError):
+    try:
+        return PASSWORD_HASHER.verify(encoded, password)
+    except (VerifyMismatchError, VerificationError, InvalidHashError):
         return False
 
 
-def issue_token(user_id: int, secret: str, lifetime: int = 1800) -> str:
-    payload = _b64(json.dumps({"sub": user_id, "exp": int(time.time()) + lifetime}, separators=(",", ":")).encode())
-    signature = _b64(hmac.new(secret.encode(), payload.encode(), hashlib.sha256).digest())
-    return f"{payload}.{signature}"
+def create_session() -> tuple[str, str, str, str, datetime]:
+    """Return raw session/CSRF values, stored hashes, and expiry."""
+    token = secrets.token_urlsafe(32)
+    csrf = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    csrf_hash = hashlib.sha256(csrf.encode()).hexdigest()
+    expires = datetime.now(timezone.utc) + SESSION_LIFETIME
+    return token, csrf, token_hash, csrf_hash, expires
 
 
-def read_token(token: str, secret: str) -> int | None:
-    try:
-        payload, signature = token.split(".")
-        expected = _b64(hmac.new(secret.encode(), payload.encode(), hashlib.sha256).digest())
-        if not hmac.compare_digest(signature, expected):
-            return None
-        data = json.loads(base64.urlsafe_b64decode(payload + "=="))
-        if int(data["exp"]) <= int(time.time()):
-            return None
-        return int(data["sub"])
-    except (ValueError, KeyError, TypeError, json.JSONDecodeError):
-        return None
+def hash_session_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def csrf_matches(cookie_value: str | None, header_value: str | None) -> bool:
+    return bool(cookie_value and header_value and hmac.compare_digest(cookie_value, header_value))
+
+
+def verify_csrf_session(cookie_value: str | None, header_value: str | None, stored_hash: str) -> bool:
+    if not csrf_matches(cookie_value, header_value):
+        return False
+    actual_hash = hashlib.sha256(cookie_value.encode()).hexdigest()
+    return hmac.compare_digest(actual_hash, stored_hash)

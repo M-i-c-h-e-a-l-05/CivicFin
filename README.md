@@ -1,13 +1,14 @@
 # CivicFin
 
-CivicFin is an early source-verified financial information platform for Indian public financial documents. Its current backend supports account registration and login, quarantined PDF uploads, approved-source PDF retrieval, verification metadata, verified-text search, and an extractive evidence response. It is not yet a complete RAG or production deployment.
+CivicFin is a source-verified financial information platform for Indian public financial documents. It provides authenticated document upload and quarantine, approved-source retrieval, reviewer verification, verified-document indexing and search, evidence-grounded assistant responses with page citations, persisted assistant history, reports and user preferences.
 
 ## Repository status
 
-- `feature/secure-retrieval` contains the secure ingestion foundation and initial API.
-- `feature/frontend-development` supplied the React/Vite UI, now integrated into this branch and connected for accounts, documents, dashboard statistics, source listing, evidence search, and assistant queries.
-- Reports, document review/approval, user roles, expiry handling, semantic embeddings, FAISS, LLM answer generation, conflict detection, and persistent settings remain unimplemented.
-- The frontend has no production mock data in the connected flows. Reports and settings show explicit unavailable states.
+- The React/Vite frontend is connected to the FastAPI service for accounts, documents, dashboard statistics, sources, review workflows, evidence search, assistant history, reports and settings.
+- Semantic embeddings and per-user FAISS indexes are persisted. Only verified, non-expired documents are eligible for retrieval.
+- The optional LLM integration requires deployment-supplied configuration. Without it, the assistant abstains from a synthesized conclusion and can show retrieved evidence for review.
+- Reports are saved from answers that have sufficient evidence and currently verified citations. They can be exported as plain text.
+- The frontend uses live API data in these workflows; it does not substitute demo records for backend failures.
 
 ## Backend setup
 
@@ -20,7 +21,7 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Set a unique random `JWT_SECRET_KEY` before use. Configure paths for `DATABASE_PATH`, `CIVICFIN_DATA_DIR`, and `DOCUMENT_STORAGE_PATH`. The SQLite database schema initializes on startup; migrations are not yet provided. Start the API with:
+Configure paths for `DATABASE_PATH`, `CIVICFIN_DATA_DIR`, `DOCUMENT_STORAGE_PATH`, and `FAISS_INDEX_DIR`. Authentication uses opaque, revocable sessions stored as hashes in SQLite; production must run behind HTTPS so session cookies use the `Secure` attribute. The pinned embedding model is downloaded from Hugging Face on first semantic-index operation; provide network access during setup or pre-cache that model revision. SQLite creates and performs limited additive schema upgrades on startup; a general migration runner is not yet provided. Start the API with:
 
 ```sh
 uvicorn backend.app.main:app --reload
@@ -28,13 +29,13 @@ uvicorn backend.app.main:app --reload
 
 Health check: `GET /health`. OpenAPI docs are available at `/docs` in development.
 
-Approved sources are configured by an administrator through the `CIVICFIN_SOURCES_JSON` environment variable, as a JSON array of `SourceRecord` fields, for example:
+Approved sources are configured at deployment through the `CIVICFIN_SOURCES_JSON` environment variable, as a JSON array of `SourceRecord` fields, for example:
 
 ```json
 [{"source_id":"rbi","publisher":"Reserve Bank of India","domains":["rbi.org.in"],"jurisdiction":"India","description":"Official RBI website","active":true}]
 ```
 
-Each configured domain should be reviewed before activation. A source domain alone does not establish the authenticity or current applicability of every document it hosts.
+Each configured domain should be reviewed before activation. A source domain alone does not establish the authenticity or current applicability of every document it hosts. New accounts receive the ordinary user role; an operator must provision reviewer or administrator roles through a controlled database operation.
 
 ## Frontend setup
 
@@ -56,11 +57,20 @@ From the repository root:
 pytest -q
 ```
 
+Security boundaries and threat assumptions are documented in [`docs/SECURITY.md`](docs/SECURITY.md) and [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md). The single-instance setup and scale-out blockers are in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
 ## Security boundaries and known limitations
 
-- User uploads are quarantined. Upload metadata and hashes do not prove publisher authenticity.
-- Only documents verified through approved-source retrieval enter the current verified chunk search.
-- Retrieved text is returned extractively; there is no LLM generation or contradiction evaluator yet.
-- Bearer tokens use a custom HMAC format and are stored by the frontend in browser local storage. This is a prototype security tradeoff; production should use a reviewed auth library and secure, HttpOnly cookie sessions or equivalent controls.
-- The current SQLite layer has no migration runner, role model, rate limiting, or backup tooling.
-- No claim of OWASP compliance is made.
+- User uploads are quarantined. Upload metadata and hashes do not prove publisher authenticity; review requires an independent retrieval from an approved source and exact SHA-256 equality.
+- Reviewer approval of an upload requires retrieval from a configured approved source and an exact SHA-256 match before trusted promotion. Approved records expire after 180 days by default unless the reviewer supplies a shorter explicit expiry.
+- Trusted chunks are embedded with a pinned Sentence Transformers model and stored in per-user persistent FAISS indexes. Expired and revoked chunks are excluded; index consistency is checked and rebuilt when needed.
+- Semantic embedding work currently runs in the API process; use a separate worker for production workloads.
+- Set `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` together to enable the optional OpenAI-compatible answer provider. With no provider configured, the assistant abstains from synthesizing and shows verified passages. Provider output is limited to cited claims; citations are checked against retrieved chunk IDs and page metadata.
+- Contradiction detection currently flags differing values for a small set of labeled metrics (income limits, age limits, benefit amounts, and interest rates). It is a warning heuristic, not complete policy-conflict analysis.
+- Sessions use opaque random tokens in HttpOnly cookies, with only token hashes stored in SQLite; state-changing requests also require a session-bound CSRF token. Passwords use Argon2id.
+- Login throttling is process-local and is not suitable for multiple workers without a shared limiter.
+- SQLite performs initial schema creation and limited additive upgrades; a general migration runner and backup tooling are not yet provided.
+- There is no self-service role administration or first-account administrator bootstrap. Provision privileged roles through a controlled operator process. Audit history is restricted to administrators.
+- Semantic embedding work currently runs in the API process; production workloads should move to a resource-limited worker.
+- Conflict detection covers a small set of labeled financial metrics and is a warning heuristic, not comprehensive policy analysis.
+- Reports currently export as text, not PDF. The application does not claim OWASP compliance.

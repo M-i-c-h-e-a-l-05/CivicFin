@@ -1,22 +1,20 @@
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? ''
-const TOKEN_KEY = 'civicfin_access_token'
-
-export function getToken(): string | null { return localStorage.getItem(TOKEN_KEY) }
-export function setToken(token: string | null): void {
-  if (token) localStorage.setItem(TOKEN_KEY, token)
-  else localStorage.removeItem(TOKEN_KEY)
+export function csrfToken(): string | null {
+  const match = document.cookie.match(/(?:^|; )civicfin_csrf=([^;]*)/)
+  return match ? decodeURIComponent(match[1]) : null
 }
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers)
-  const token = getToken()
-  if (token) headers.set('Authorization', `Bearer ${token}`)
+  const csrf = csrfToken()
+  if (csrf && !['GET', 'HEAD', 'OPTIONS'].includes((init.method ?? 'GET').toUpperCase())) headers.set('X-CSRF-Token', csrf)
   if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
-  const response = await fetch(`${API_BASE}${path}`, { ...init, headers })
+  const response = await fetch(`${API_BASE}${path}`, { ...init, headers, credentials: 'include' })
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { detail?: string } | null
     throw new Error(body?.detail ?? `Request failed (${response.status})`)
   }
+  if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
 }
 
@@ -38,8 +36,7 @@ export interface DashboardStats {
 }
 
 export async function login(email: string, password: string): Promise<void> {
-  const result = await api<{ access_token: string }>('/api/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) })
-  setToken(result.access_token)
+  await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) })
 }
 
 export async function register(email: string, password: string): Promise<void> {
@@ -49,4 +46,15 @@ export async function register(email: string, password: string): Promise<void> {
 
 export async function uploadDocument(file: File): Promise<DocumentRecord> {
   return api('/api/documents/upload', { method: 'POST', headers: { 'Content-Type': 'application/pdf', 'X-Filename': file.name }, body: file })
+}
+
+export async function downloadDocument(id: string, filename: string): Promise<void> {
+  const response = await fetch(`${API_BASE}/api/documents/${encodeURIComponent(id)}/download`, { credentials: 'include' })
+  if (!response.ok) throw new Error(`Download failed (${response.status})`)
+  const url = URL.createObjectURL(await response.blob())
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  URL.revokeObjectURL(url)
 }
