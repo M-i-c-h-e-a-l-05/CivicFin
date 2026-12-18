@@ -3,6 +3,7 @@ import base64
 import hashlib
 import sqlite3
 import stat
+from contextlib import contextmanager
 
 import httpx2
 import pytest
@@ -16,6 +17,20 @@ def load_app(tmp_path, monkeypatch):
     monkeypatch.setenv("JWT_SECRET_KEY", "test-secret-key-with-sufficient-entropy")
     import backend.app.main as main
     return importlib.reload(main)
+
+
+async def prepare_reviewer_approval(main, client, content):
+    await client.post("/api/auth/register", json={"email":"citizen-phase2@example.in", "password":"long-test-password"})
+    await client.post("/api/auth/login", json={"email":"citizen-phase2@example.in", "password":"long-test-password"})
+    uploaded = await client.post("/api/documents/upload", content=content, headers={"Content-Type":"application/pdf", "X-CSRF-Token":client.cookies.get("civicfin_csrf")})
+    assert uploaded.status_code == 201
+    document_id = uploaded.json()["id"]
+    await client.post("/api/auth/register", json={"email":"reviewer-phase2@example.in", "password":"long-test-password"})
+    with main.DATABASE.connect() as db:
+        db.execute("UPDATE users SET role='reviewer' WHERE email=?", ("reviewer-phase2@example.in",))
+    await client.post("/api/auth/logout", headers={"X-CSRF-Token":client.cookies.get("civicfin_csrf")})
+    await client.post("/api/auth/login", json={"email":"reviewer-phase2@example.in", "password":"long-test-password"})
+    return document_id, {"X-CSRF-Token":client.cookies.get("civicfin_csrf")}
 
 
 @pytest.mark.anyio
@@ -193,6 +208,10 @@ async def test_approval_requires_exact_official_source_hash_and_indexes_pages(tm
         await client.post("/api/auth/login", json={"email":"citizen@example.in", "password":"long-test-password"})
         uploaded = await client.post("/api/documents/upload", content=content, headers={"Content-Type":"application/pdf", "X-CSRF-Token":client.cookies.get("civicfin_csrf")})
         document_id = uploaded.json()["id"]
+        with main.DATABASE.connect() as db:
+            original_path = db.execute("SELECT storage_path FROM documents WHERE id=?", (document_id,)).fetchone()[0]
+            db.execute("INSERT INTO documents(id,owner_id,filename,sha256,size,status,storage_path,created_at) VALUES(?,?,?,?,?,?,?,?)", ("shared-quarantine-document", 1, "duplicate.pdf", digest, len(content), "quarantined", original_path, "now"))
+            db.execute("INSERT INTO provenance(document_id,channel,received_at) VALUES(?,?,?)", ("shared-quarantine-document", "user_upload", "now"))
         await client.post("/api/auth/register", json={"email":"reviewer@example.in", "password":"long-test-password"})
         with main.DATABASE.connect() as db:
             db.execute("UPDATE users SET role='reviewer' WHERE email=?", ("reviewer@example.in",))
@@ -207,11 +226,123 @@ async def test_approval_requires_exact_official_source_hash_and_indexes_pages(tm
         approved = await client.post(f"/api/admin/documents/{document_id}/approve", json={"reason":"Hash matched independently retrieved official PDF", "source_url":"https://test.gov.in/scheme.pdf"}, headers={"X-CSRF-Token":client.cookies.get("civicfin_csrf")})
         assert approved.status_code == 200, approved.text
         assert approved.json()["status"] == "verified"
+        assert main.STORAGE.read(digest, quarantine=True) == content
         await client.post("/api/auth/logout", headers={"X-CSRF-Token":client.cookies.get("civicfin_csrf")})
         await client.post("/api/auth/login", json={"email":"citizen@example.in", "password":"long-test-password"})
         results = await client.get("/api/search", params={"q":"eligibility income"})
         assert results.status_code == 200
         assert results.json()[0]["start_page"] == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure_stage,expected_status", [("extract", 422), ("chunk", 422), ("store", 422), ("database", 422), ("index", 503)])
+async def test_failed_approval_stays_quarantined_and_removes_unreferenced_trusted_copy(tmp_path, monkeypatch, failure_stage, expected_status):
+    import json
+    import pymupdf
+    from backend.app.retrieval.pdf_downloader import DownloadedPDF
+    from backend.app.retrieval.secure_storage import SecureStorageError
+
+    monkeypatch.setenv("CIVICFIN_SOURCES_JSON", json.dumps([{"source_id":"test-source","publisher":"Test Official Publisher","domains":["test.gov.in"],"jurisdiction":"India","description":"Test source"}]))
+    main = load_app(tmp_path, monkeypatch)
+    document = pymupdf.open()
+    page = document.new_page()
+    page.insert_text((72,72), "Verified scheme eligibility requires annual income evidence.")
+    official_path = tmp_path / "official.pdf"
+    document.save(official_path)
+    document.close()
+    content = official_path.read_bytes()
+    digest = hashlib.sha256(content).hexdigest()
+
+    async def fake_download(client, url, temp_dir=None):
+        path = tmp_path / "retrieved.pdf"
+        path.write_bytes(content)
+        return DownloadedPDF(path=path, size=len(content), sha256=digest)
+
+    monkeypatch.setattr(main, "download_pdf", fake_download)
+    if failure_stage == "extract":
+        monkeypatch.setattr(main, "extract_pdf", lambda *_args: (_ for _ in ()).throw(main.PDFExtractionError("injected extraction failure")))
+    elif failure_stage == "chunk":
+        monkeypatch.setattr(main, "chunk_document", lambda *_args: (_ for _ in ()).throw(ValueError("injected chunk failure")))
+    elif failure_stage == "store":
+        monkeypatch.setattr(main.STORAGE, "store", lambda *_args: (_ for _ in ()).throw(SecureStorageError("injected trusted storage failure")))
+    elif failure_stage == "index":
+        monkeypatch.setattr(main.VECTOR_INDEX, "index_user", lambda *_args: (_ for _ in ()).throw(main.VectorIndexError("injected index failure")))
+        monkeypatch.setattr(main.VECTOR_INDEX, "rebuild", lambda *_args: 0)
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=main.app), base_url="http://test") as client:
+        document_id, csrf = await prepare_reviewer_approval(main, client, content)
+        if failure_stage == "database":
+            original_connect = main.DATABASE.connect
+            calls = {"count": 0}
+
+            @contextmanager
+            def fail_promotion_transaction():
+                calls["count"] += 1
+                if calls["count"] == 4:
+                    raise sqlite3.OperationalError("injected promotion transaction failure")
+                with original_connect() as connection:
+                    yield connection
+
+            monkeypatch.setattr(main.DATABASE, "connect", fail_promotion_transaction)
+        response = await client.post(f"/api/admin/documents/{document_id}/approve", json={"reason":"Independently checked official source", "source_url":"https://test.gov.in/scheme.pdf"}, headers=csrf)
+        assert response.status_code == expected_status, response.text
+        with main.DATABASE.connect() as db:
+            row = db.execute("SELECT status,storage_path FROM documents WHERE id=?", (document_id,)).fetchone()
+            chunks = db.execute("SELECT verification_status FROM document_chunks WHERE document_id=?", (document_id,)).fetchall()
+            mappings = db.execute("SELECT COUNT(*) FROM embedding_maps WHERE chunk_id IN (SELECT id FROM document_chunks WHERE document_id=?)", (document_id,)).fetchone()[0]
+        assert row["status"] == "quarantined"
+        assert "quarantine" in row["storage_path"]
+        assert all(chunk["verification_status"] == "quarantined" for chunk in chunks)
+        assert mappings == 0
+        trusted_pdfs = [path for path in main.STORAGE.root.rglob("*.pdf") if main.STORAGE.quarantine_root not in path.parents]
+        assert trusted_pdfs == []
+        assert main.STORAGE.read(digest, quarantine=True) == content
+        assert await main._search("eligibility", 1, 20) == []
+
+
+@pytest.mark.anyio
+async def test_quarantine_cleanup_failure_is_reported_and_audited_after_complete_promotion(tmp_path, monkeypatch):
+    import json
+    import pymupdf
+    from backend.app.retrieval.pdf_downloader import DownloadedPDF
+    from backend.app.retrieval.secure_storage import SecureStorageError
+
+    monkeypatch.setenv("CIVICFIN_SOURCES_JSON", json.dumps([{"source_id":"test-source","publisher":"Test Official Publisher","domains":["test.gov.in"],"jurisdiction":"India","description":"Test source"}]))
+    main = load_app(tmp_path, monkeypatch)
+    document = pymupdf.open()
+    page = document.new_page()
+    page.insert_text((72,72), "Verified scheme eligibility requires annual income evidence.")
+    official_path = tmp_path / "official.pdf"
+    document.save(official_path)
+    document.close()
+    content = official_path.read_bytes()
+    digest = hashlib.sha256(content).hexdigest()
+
+    async def fake_download(client, url, temp_dir=None):
+        path = tmp_path / "retrieved.pdf"
+        path.write_bytes(content)
+        return DownloadedPDF(path=path, size=len(content), sha256=digest)
+
+    monkeypatch.setattr(main, "download_pdf", fake_download)
+    monkeypatch.setattr(main.VECTOR_INDEX, "index_user", lambda *_args: 1)
+    original_delete = main.STORAGE.delete
+
+    def fail_quarantine_cleanup(document_hash, quarantine=False):
+        if quarantine:
+            raise SecureStorageError("injected quarantine cleanup failure")
+        return original_delete(document_hash, quarantine=quarantine)
+
+    monkeypatch.setattr(main.STORAGE, "delete", fail_quarantine_cleanup)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=main.app), base_url="http://test") as client:
+        document_id, csrf = await prepare_reviewer_approval(main, client, content)
+        response = await client.post(f"/api/admin/documents/{document_id}/approve", json={"reason":"Independently checked official source", "source_url":"https://test.gov.in/scheme.pdf"}, headers=csrf)
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "verified"
+        assert response.json()["cleanup_pending"] is True
+        with main.DATABASE.connect() as db:
+            assert db.execute("SELECT status FROM documents WHERE id=?", (document_id,)).fetchone()[0] == "verified"
+            assert db.execute("SELECT COUNT(*) FROM audit_logs WHERE action='document.quarantine_cleanup_pending' AND object_id=?", (document_id,)).fetchone()[0] == 1
+        assert main.STORAGE.read(digest, quarantine=True) == content
 
 
 @pytest.mark.anyio
@@ -250,7 +381,7 @@ async def test_assistant_abstains_without_provider_and_binds_citations(tmp_path,
         with main.DATABASE.connect() as db:
             db.execute("INSERT INTO documents(id,owner_id,filename,sha256,size,status,storage_path,created_at) VALUES(?,?,?,?,?,?,?,?)", ("doc",1,"scheme.pdf","a"*64,1,"verified","/unused","now"))
             db.execute("INSERT INTO document_chunks(id,document_id,chunk_index,text,start_page,end_page,page_numbers,verification_status) VALUES(?,?,?,?,?,?,?,?)", ("doc:0","doc",0,"Annual income limit is ₹2,00,000.",1,1,"[1]","verified"))
-        evidence = {"id":"doc:0","document_id":"doc","filename":"scheme.pdf","text":"Annual income limit is ₹2,00,000.","start_page":1,"end_page":1,"page_numbers":"[1]","source_id":"source","source_url":"https://gov.in/scheme.pdf"}
+        evidence = {"id":"doc:0","document_id":"doc","filename":"scheme.pdf","text":"Annual income limit is ₹2,00,000.","start_page":1,"end_page":1,"page_numbers":"[1]","source_id":"source","source_url":"https://gov.in/scheme.pdf","document_status":"verified","chunk_status":"verified","expires_at":None}
         monkeypatch.setattr(main.VECTOR_INDEX, "search", lambda *args: [evidence])
         monkeypatch.setattr(main, "ANSWER_PROVIDER", None)
         response = await client.post("/api/assistant/ask", json={"question":"What is the income limit?"}, headers={"X-CSRF-Token":client.cookies.get("civicfin_csrf")})
@@ -260,7 +391,7 @@ async def test_assistant_abstains_without_provider_and_binds_citations(tmp_path,
 
         class FakeProvider:
             async def answer(self, question, passages):
-                return {"insufficient":False,"claims":[{"text":"The income limit is ₹2,00,000.","citations":["doc:0"]}]}
+                return {"insufficient":False,"claims":[{"type":"direct","text":"The income limit is ₹2,00,000.","citations":["doc:0"]}]}
 
         monkeypatch.setattr(main, "ANSWER_PROVIDER", FakeProvider())
         grounded = await client.post("/api/assistant/ask", json={"question":"What is the income limit?"}, headers={"X-CSRF-Token":client.cookies.get("civicfin_csrf")})
@@ -281,6 +412,47 @@ async def test_assistant_abstains_without_provider_and_binds_citations(tmp_path,
         fabricated = await client.post("/api/assistant/ask", json={"question":"What is the income limit?"}, headers={"X-CSRF-Token":client.cookies.get("civicfin_csrf")})
         assert fabricated.json()["sufficient_evidence"] is False
         assert fabricated.json()["generation_mode"] == "abstained"
+
+        class MalformedProvider:
+            async def answer(self, question, passages):
+                return ["malformed", "provider", "response"]
+
+        monkeypatch.setattr(main, "ANSWER_PROVIDER", MalformedProvider())
+        malformed = await client.post("/api/assistant/ask", json={"question":"What is the income limit?"}, headers={"X-CSRF-Token":client.cookies.get("civicfin_csrf")})
+        assert malformed.status_code == 200
+        assert malformed.json()["sufficient_evidence"] is False
+        assert malformed.json()["generation_mode"] == "abstained"
+
+
+@pytest.mark.anyio
+async def test_assistant_abstains_when_current_sources_conflict(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("CIVICFIN_SOURCES_JSON", json.dumps([{"source_id":"official","publisher":"Finance Department","domains":["finance.gov.in"],"jurisdiction":"India","description":"Official finance source"}]))
+    main = load_app(tmp_path, monkeypatch)
+    evidence = [
+        {"id":"a:0","document_id":"a","filename":"a.pdf","text":"Annual income limit is ₹2,00,000.","start_page":1,"end_page":1,"page_numbers":"[1]","source_id":"official","source_url":"https://finance.gov.in/a.pdf","document_status":"verified","chunk_status":"verified","expires_at":None,"scheme_id":"scheme-alpha"},
+        {"id":"b:0","document_id":"b","filename":"b.pdf","text":"Annual income limit is ₹3,00,000.","start_page":2,"end_page":2,"page_numbers":"[2]","source_id":"official","source_url":"https://finance.gov.in/b.pdf","document_status":"verified","chunk_status":"verified","expires_at":None,"scheme_id":"scheme-alpha"},
+    ]
+    monkeypatch.setattr(main.VECTOR_INDEX, "search", lambda *_args: evidence)
+
+    class MustNotGenerate:
+        async def answer(self, *_args):
+            raise AssertionError("Provider must not resolve a conflict")
+
+    monkeypatch.setattr(main, "ANSWER_PROVIDER", MustNotGenerate())
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=main.app), base_url="http://test") as client:
+        await client.post("/api/auth/register", json={"email":"conflict@example.in", "password":"long-test-password"})
+        await client.post("/api/auth/login", json={"email":"conflict@example.in", "password":"long-test-password"})
+        with main.DATABASE.connect() as db:
+            for item in evidence:
+                db.execute("INSERT INTO documents(id,owner_id,filename,sha256,size,status,storage_path,created_at) VALUES(?,?,?,?,?,?,?,?)", (item["document_id"], 1, item["filename"], "a"*64, 1, "verified", "/unused", "now"))
+                db.execute("INSERT INTO document_chunks(id,document_id,chunk_index,text,start_page,end_page,page_numbers,verification_status) VALUES(?,?,?,?,?,?,?,?)", (item["id"], item["document_id"], 0, item["text"], item["start_page"], item["end_page"], item["page_numbers"], "verified"))
+        response = await client.post("/api/assistant/ask", json={"question":"What is the income limit?"}, headers={"X-CSRF-Token":client.cookies.get("civicfin_csrf")})
+        assert response.status_code == 200
+        assert response.json()["sufficient_evidence"] is False
+        assert response.json()["generation_mode"] == "conflict_abstention"
+        assert response.json()["conflicts"][0]["status"] == "conflict"
 
 
 @pytest.mark.anyio

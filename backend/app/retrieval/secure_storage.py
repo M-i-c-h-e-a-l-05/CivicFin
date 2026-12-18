@@ -21,6 +21,7 @@ class StoredDocument:
     path: Path
     size: int
     sha256: str
+    created: bool = False
 
 
 class SecureDocumentStorage:
@@ -635,6 +636,7 @@ class SecureDocumentStorage:
                         path=destination,
                         size=downloaded.size,
                         sha256=document_hash,
+                        created=True,
                     )
 
                 except SecureStorageError:

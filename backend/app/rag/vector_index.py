@@ -252,7 +252,7 @@ class VerifiedVectorIndex:
         now = datetime.now(timezone.utc).isoformat()
         with self.database.connect() as db:
             rows = db.execute(
-                f"SELECT c.id,c.document_id,d.filename,d.expires_at,p.source_id,p.source_url,c.text,c.start_page,c.end_page,c.page_numbers "
+                f"SELECT c.id,c.document_id,d.filename,d.status AS document_status,c.verification_status AS chunk_status,d.expires_at,p.source_id,p.source_url,c.text,c.start_page,c.end_page,c.page_numbers "
                 f"FROM document_chunks c JOIN documents d ON d.id=c.document_id LEFT JOIN provenance p ON p.document_id=d.id "
                 f"WHERE c.id IN ({placeholders}) AND d.owner_id=? AND d.status='verified' "
                 "AND c.verification_status='verified' AND (d.expires_at IS NULL OR d.expires_at>?)",

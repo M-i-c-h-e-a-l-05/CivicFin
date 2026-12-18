@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -31,7 +32,7 @@ from backend.app.ingestion.pdf_extractor import PDFExtractionError, extract_pdf
 from backend.app.ingestion.chunker import chunk_document
 from backend.app.rag.vector_index import VerifiedVectorIndex, VectorIndexError
 from backend.app.rag.provider import LLMProviderError, OpenAICompatibleProvider
-from backend.app.rag.evidence import build_citations, detect_conflicts, validate_generated_claims
+from backend.app.rag.evidence import build_citations, detect_conflicts, evidence_is_sufficient, validate_generated_claims
 import hmac
 from urllib.parse import quote
 
@@ -68,6 +69,7 @@ def configured_registry() -> SourceRegistry:
 
 REGISTRY = configured_registry()
 app = FastAPI(title="CivicFin", version="0.1.0")
+logger = logging.getLogger("civicfin.retrieval")
 LOGIN_LIMITER = LoginRateLimiter()
 COOKIE_SECURE = os.getenv("APP_ENV", "development").lower() == "production"
 DUMMY_PASSWORD_HASH = hash_password("unusable-civicfin-dummy-password")
@@ -295,10 +297,36 @@ class ReviewDecision(BaseModel):
     expires_at: datetime | None = None
 
 
+def _delete_blob_if_unreferenced(document_id: str, digest: str, path: Path, quarantine: bool) -> bool:
+    """Delete one content-addressed blob only when no other row points to it."""
+    with DATABASE.connect() as db:
+        references = db.execute("SELECT COUNT(*) FROM documents WHERE storage_path=? AND id<>?", (str(path), document_id)).fetchone()[0]
+    if references:
+        return False
+    STORAGE.delete(digest, quarantine=quarantine)
+    return True
+
+
+def _rollback_document_approval(row: sqlite3.Row, document_id: str, reviewer_id: int, reason: str, approved_at: str, now: str) -> None:
+    """Restore quarantine eligibility and invalidate any partial vector mapping."""
+    with DATABASE.connect() as db:
+        updated = db.execute("UPDATE documents SET status='quarantined',storage_path=?,expires_at=?,reviewed_at=NULL,reviewer_id=NULL WHERE id=? AND status='verified' AND reviewer_id=?", (row["storage_path"], row["expires_at"], document_id, reviewer_id))
+        if updated.rowcount != 1:
+            raise RuntimeError("Approval state changed before rollback could be applied")
+        db.execute("UPDATE document_chunks SET verification_status='quarantined' WHERE document_id=?", (document_id,))
+        db.execute("DELETE FROM embedding_maps WHERE chunk_id IN (SELECT id FROM document_chunks WHERE document_id=?)", (document_id,))
+        db.execute("UPDATE provenance SET channel=?,source_id=?,source_url=? WHERE document_id=?", (row["channel"], row["source_id"], row["source_url"], document_id))
+        db.execute("DELETE FROM document_reviews WHERE document_id=? AND reviewer_id=? AND decision='approved' AND created_at=?", (document_id, reviewer_id, approved_at))
+        db.execute("DELETE FROM verification_records WHERE document_id=? AND reviewer_id=? AND status='verified' AND checked_at=?", (document_id, reviewer_id, approved_at))
+        db.execute("INSERT INTO document_reviews(document_id,reviewer_id,decision,reason,evidence_url,created_at) VALUES(?,?,?,?,?,?)", (document_id, reviewer_id, "promotion_failed", reason[:1000], row["source_url"], now))
+        db.execute("INSERT INTO verification_records(document_id,status,reason,checked_at,reviewer_id,evidence_url) VALUES(?,?,?,?,?,?)", (document_id, "quarantined", reason[:1000], now, reviewer_id, row["source_url"]))
+        db.execute("INSERT INTO audit_logs(actor_id,action,object_id,created_at) VALUES(?,?,?,?)", (reviewer_id, "document.approval_rollback", document_id, now))
+
+
 @app.post("/api/admin/documents/{document_id}/approve")
 async def approve_document(document_id: str, decision: ReviewDecision, request: Request, reviewer_id: int = Depends(reviewer_user)) -> dict:
     with DATABASE.connect() as db:
-        row = db.execute("SELECT d.*,p.channel FROM documents d LEFT JOIN provenance p ON p.document_id=d.id WHERE d.id=?", (document_id,)).fetchone()
+        row = db.execute("SELECT d.*,p.channel,p.source_id,p.source_url FROM documents d LEFT JOIN provenance p ON p.document_id=d.id WHERE d.id=?", (document_id,)).fetchone()
     if row is None:
         raise HTTPException(404, "Document not found")
     if row["owner_id"] == reviewer_id:
@@ -314,25 +342,48 @@ async def approve_document(document_id: str, decision: ReviewDecision, request: 
         # Require periodic revalidation by default; reviewers can choose a
         # shorter explicit validity period for time-sensitive guidance.
         expires_at = datetime.now(timezone.utc) + timedelta(days=180)
-
+    downloaded = None
+    trusted = None
+    database_promoted = False
+    keep_trusted_on_failure = False
+    cleanup_pending = False
+    response_payload = None
     try:
         source = validate_source_url(decision.source_url, REGISTRY)
         async with SafeHTTPClient(REGISTRY) as client:
             downloaded = await download_pdf(client, decision.source_url)
-        try:
-            actual_hash = calculate_file_hash(downloaded.path)
-            if not hmac.compare_digest(actual_hash, row["sha256"]):
-                raise HTTPException(422, "Official source document does not match the quarantined upload")
-            official_provenance = ProvenanceRecord(document_id=document_id, channel=DocumentChannel.OFFICIAL_RETRIEVAL, original_filename=row["filename"], file_hash=actual_hash, received_at=datetime.now(timezone.utc), source_id=source.source_id, original_url=decision.source_url, final_url=decision.source_url)
-            result = verify_document(official_provenance, downloaded.path, REGISTRY)
-            if result.status != VerificationStatus.VERIFIED:
-                raise HTTPException(422, "Independent source verification failed")
-            trusted = STORAGE.store(downloaded)
-        finally:
-            downloaded.path.unlink(missing_ok=True)
+        actual_hash = calculate_file_hash(downloaded.path)
+        if not hmac.compare_digest(actual_hash, row["sha256"]):
+            raise HTTPException(422, "Official source document does not match the quarantined upload")
+        official_provenance = ProvenanceRecord(document_id=document_id, channel=DocumentChannel.OFFICIAL_RETRIEVAL, original_filename=row["filename"], file_hash=actual_hash, received_at=datetime.now(timezone.utc), source_id=source.source_id, original_url=decision.source_url, final_url=decision.source_url)
+        result = verify_document(official_provenance, downloaded.path, REGISTRY)
+        if result.status != VerificationStatus.VERIFIED:
+            raise HTTPException(422, "Independent source verification failed")
 
-        extracted = extract_pdf(trusted.path)
+        # Parse and validate the independently retrieved bytes before trusted
+        # storage or any database/index promotion occurs.
+        extracted = extract_pdf(downloaded.path)
+        if extracted.file_hash != actual_hash or extracted.total_pages != len(extracted.pages) or not extracted.pages:
+            raise HTTPException(422, "Official PDF extraction did not match the verified document")
+        extracted.document_id = document_id
         chunks = chunk_document(extracted)
+        if not chunks or any(not chunk.page_numbers or min(chunk.page_numbers) < 1 or max(chunk.page_numbers) > extracted.total_pages for chunk in chunks):
+            raise HTTPException(422, "Official PDF did not produce valid page-grounded text")
+        for chunk in chunks:
+            chunk.verification_status = VerificationStatus.VERIFIED.value
+
+        trusted = STORAGE.store(downloaded)
+        if not hmac.compare_digest(calculate_file_hash(trusted.path), actual_hash):
+            raise HTTPException(422, "Trusted document failed post-storage integrity validation")
+        try:
+            downloaded.path.unlink()
+            downloaded = None
+        except FileNotFoundError:
+            downloaded = None
+        except OSError:
+            cleanup_pending = True
+            with DATABASE.connect() as db:
+                db.execute("INSERT INTO audit_logs(actor_id,action,object_id,created_at) VALUES(?,?,?,?)", (reviewer_id, "document.download_cleanup_pending", document_id, datetime.now(timezone.utc).isoformat()))
         now = datetime.now(timezone.utc).isoformat()
         with DATABASE.connect() as db:
             updated = db.execute("UPDATE documents SET status='verified',storage_path=?,reviewed_at=?,reviewer_id=?,expires_at=? WHERE id=? AND status='quarantined'", (str(trusted.path), now, reviewer_id, expires_at.isoformat() if expires_at else None, document_id))
@@ -342,20 +393,62 @@ async def approve_document(document_id: str, decision: ReviewDecision, request: 
             db.execute("INSERT INTO document_reviews(document_id,reviewer_id,decision,reason,evidence_url,created_at) VALUES(?,?,?,?,?,?)", (document_id, reviewer_id, "approved", decision.reason, official_provenance.original_url, now))
             db.execute("INSERT INTO verification_records(document_id,status,reason,checked_at,reviewer_id,evidence_url) VALUES(?,?,?,?,?,?)", (document_id, "verified", decision.reason, now, reviewer_id, official_provenance.original_url))
             for chunk in chunks:
-                chunk.verification_status = "verified"
-                db.execute("INSERT INTO document_chunks(id,document_id,chunk_index,text,start_page,end_page,page_numbers,verification_status) VALUES(?,?,?,?,?,?,?,?)", (chunk.chunk_id, document_id, chunk.chunk_index, chunk.text, chunk.start_page, chunk.end_page, json.dumps(chunk.page_numbers or []), "verified"))
+                inserted = db.execute("INSERT INTO document_chunks(id,document_id,chunk_index,text,start_page,end_page,page_numbers,verification_status) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET text=excluded.text,start_page=excluded.start_page,end_page=excluded.end_page,page_numbers=excluded.page_numbers,verification_status='verified' WHERE document_chunks.document_id=excluded.document_id", (chunk.chunk_id, document_id, chunk.chunk_index, chunk.text, chunk.start_page, chunk.end_page, json.dumps(chunk.page_numbers), "verified"))
+                if inserted.rowcount != 1:
+                    raise sqlite3.IntegrityError("Document chunk identifier collision")
             db.execute("INSERT INTO audit_logs(actor_id,action,object_id,created_at) VALUES(?,?,?,?)", (reviewer_id, "document.approve", document_id, now))
+        database_promoted = True
         try:
             VECTOR_INDEX.index_user(row["owner_id"])
-            indexed = True
-        except VectorIndexError:
-            indexed = False
-        STORAGE.delete(row["sha256"], quarantine=True)
-        return {"id": document_id, "status": "verified", "source_id": source.source_id, "sha256": actual_hash, "chunk_count": len(chunks), "indexed": indexed, "reviewer_id": reviewer_id}
+        except Exception as exc:
+            rollback_at = datetime.now(timezone.utc).isoformat()
+            try:
+                _rollback_document_approval(row, document_id, reviewer_id, "Approval was reverted because trusted indexing failed.", now, rollback_at)
+                database_promoted = False
+                try:
+                    VECTOR_INDEX.rebuild(row["owner_id"])
+                except Exception as rebuild_error:
+                    with DATABASE.connect() as db:
+                        db.execute("INSERT INTO audit_logs(actor_id,action,object_id,created_at) VALUES(?,?,?,?)", (reviewer_id, "document.index_cleanup_failed", document_id, datetime.now(timezone.utc).isoformat()))
+                    raise HTTPException(503, "Index cleanup failed after approval rollback; retrieval remains unavailable until rebuild") from rebuild_error
+            except HTTPException:
+                raise
+            except Exception as rollback_error:
+                keep_trusted_on_failure = True
+                raise HTTPException(503, "Indexing failed and approval rollback could not be confirmed") from rollback_error
+            raise HTTPException(503, "Document approval was rolled back because indexing failed") from exc
+
+        try:
+            _delete_blob_if_unreferenced(document_id, row["sha256"], STORAGE.quarantine_root / row["sha256"][:2] / f"{row['sha256']}.pdf", quarantine=True)
+        except (OSError, SecureStorageError):
+            cleanup_pending = True
+            with DATABASE.connect() as db:
+                db.execute("INSERT INTO audit_logs(actor_id,action,object_id,created_at) VALUES(?,?,?,?)", (reviewer_id, "document.quarantine_cleanup_pending", document_id, datetime.now(timezone.utc).isoformat()))
+        response_payload = {"id": document_id, "status": "verified", "source_id": source.source_id, "sha256": actual_hash, "chunk_count": len(chunks), "indexed": True, "cleanup_pending": cleanup_pending, "reviewer_id": reviewer_id}
+        return response_payload
     except HTTPException:
         raise
-    except (OSError, ValueError, PDFExtractionError, RetrievalPipelineError, SafeTransportError) as exc:
+    except (OSError, ValueError, PDFExtractionError, RetrievalPipelineError, SafeTransportError, SecureStorageError, sqlite3.Error) as exc:
         raise HTTPException(422, "Unable to verify document against an approved official source") from exc
+    finally:
+        if downloaded is not None:
+            try:
+                downloaded.path.unlink(missing_ok=True)
+            except OSError:
+                cleanup_pending = True
+                if response_payload is not None:
+                    response_payload["cleanup_pending"] = True
+                with DATABASE.connect() as db:
+                    db.execute("INSERT INTO audit_logs(actor_id,action,object_id,created_at) VALUES(?,?,?,?)", (reviewer_id, "document.download_cleanup_pending", document_id, datetime.now(timezone.utc).isoformat()))
+        if trusted is not None and not database_promoted and not keep_trusted_on_failure:
+            try:
+                _delete_blob_if_unreferenced(document_id, trusted.sha256, trusted.path, quarantine=False)
+            except FileNotFoundError:
+                pass
+            except (OSError, SecureStorageError, sqlite3.Error) as cleanup_error:
+                with DATABASE.connect() as db:
+                    db.execute("INSERT INTO audit_logs(actor_id,action,object_id,created_at) VALUES(?,?,?,?)", (reviewer_id, "document.trusted_cleanup_failed", document_id, datetime.now(timezone.utc).isoformat()))
+                raise HTTPException(500, "Promotion failed and trusted-file cleanup could not be confirmed") from cleanup_error
 
 
 class Rejection(BaseModel):
@@ -500,6 +593,14 @@ async def retrieve_document(payload: RetrievalRequest, user_id: int = Depends(cu
         async with SafeHTTPClient(REGISTRY) as client:
             result = await retrieve_and_ingest(payload.url, client, REGISTRY, STORAGE)
     except (ValueError, RetrievalPipelineError, SafeTransportError) as exc:
+        # Keep user-facing errors generic, but emit exception classes (not URLs,
+        # document content, headers, or provider secrets) for operator diagnosis.
+        chain = []
+        cause = exc
+        while cause is not None and len(chain) < 5:
+            chain.append(type(cause).__name__)
+            cause = cause.__cause__ or cause.__context__
+        logger.warning("Official retrieval failed; exception_chain=%s", " -> ".join(chain))
         # Never expose network or parser exception details to callers.
         raise HTTPException(422, "Document retrieval or verification failed") from exc
     provenance = result.provenance
@@ -637,12 +738,33 @@ async def ask(question: Question, user_id: int = Depends(current_user)) -> dict:
     if not evidence:
         return persist_answer(query_id, user_id, {"answer": "I don’t have enough verified evidence in your available documents to answer this question.", "sufficient_evidence": False, "conflict_detected": False, "claims": [], "citations": []})
     sources = {source.source_id: {"publisher": source.publisher} for source in REGISTRY.list_sources()}
+    source_context = {source.source_id: source for source in REGISTRY.list_sources()}
+    contextual_evidence = []
+    for item in evidence:
+        contextual = dict(item)
+        source = source_context.get(item.get("source_id"))
+        if source:
+            contextual["publisher"] = source.publisher
+            contextual["issuer"] = source.publisher
+            contextual["jurisdiction"] = source.jurisdiction
+        contextual_evidence.append(contextual)
+    evidence = contextual_evidence
     citations = build_citations(evidence, sources)
     evidence_by_chunk = {item["id"]: item for item in evidence}
     citation_by_chunk = {item["chunk_id"]: item for item in citations}
     conflicts = detect_conflicts(evidence)
-    if not citations:
-        return persist_answer(query_id, user_id, {"answer": "Retrieved passages did not contain valid page references, so I can’t provide a cited answer.", "sufficient_evidence": False, "conflict_detected": bool(conflicts), "conflicts": conflicts, "claims": [], "citations": []})
+    if not evidence_is_sufficient(evidence) or not citations:
+        return persist_answer(query_id, user_id, {"answer": "Retrieved passages could not be validated as current, verified, page-grounded evidence, so I’m abstaining.", "sufficient_evidence": False, "conflict_detected": bool(conflicts), "conflicts": conflicts, "claims": [], "citations": citations})
+    if conflicts:
+        return persist_answer(query_id, user_id, {
+            "answer": "Different values were found in the retrieved sources. Their scheme applicability, issuer, dates, or policy context do not establish which value applies, so I’m not drawing a definitive conclusion.",
+            "sufficient_evidence": False,
+            "conflict_detected": True,
+            "conflicts": conflicts,
+            "claims": [],
+            "citations": citations,
+            "generation_mode": "conflict_abstention",
+        })
     if ANSWER_PROVIDER is None:
         return persist_answer(query_id, user_id, {
             "answer": "No configured answer-generation provider is available. I can’t determine whether these passages fully answer the question; the verified passages are shown for review.",
@@ -659,8 +781,7 @@ async def ask(question: Question, user_id: int = Depends(current_user)) -> dict:
     except LLMProviderError:
         generated = {"insufficient": True, "claims": []}
     claims = validate_generated_claims(generated, evidence)
-    insufficient = generated.get("insufficient") is True or claims is None
-    if insufficient:
+    if claims is None:
         return persist_answer(query_id, user_id, {
             "answer": "The retrieved verified evidence is insufficient to establish a reliable answer. Please consult the cited passages or provide more specific details.",
             "sufficient_evidence": False,
@@ -675,7 +796,7 @@ async def ask(question: Question, user_id: int = Depends(current_user)) -> dict:
         valid_citations = [citation_by_chunk[cid] for cid in claim["citation_chunk_ids"] if cid in citation_by_chunk and cid in evidence_by_chunk]
         if not valid_citations:
             return persist_answer(query_id, user_id, {"answer": "The generated response did not pass citation validation, so CivicFin is abstaining.", "sufficient_evidence": False, "conflict_detected": bool(conflicts), "conflicts": conflicts, "claims": [], "citations": citations, "generation_mode": "citation_validation_failed"})
-        resolved_claims.append({"text": claim["text"], "citations": valid_citations})
+        resolved_claims.append({"text": claim["text"], "type": claim["type"], "citations": valid_citations})
     answer = "\n\n".join(claim["text"] for claim in resolved_claims)
     if conflicts:
         answer = "Conflicting verified passages were found. Review the cited statements and source details before relying on a conclusion.\n\n" + answer

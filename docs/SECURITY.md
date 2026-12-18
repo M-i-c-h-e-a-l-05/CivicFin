@@ -8,8 +8,8 @@ CivicFin uses layered controls for document authenticity, access control, networ
 - API handlers enforce authentication, reviewer/admin roles where required, and owner scoping for private documents, reports and assistant history. User uploads enter quarantine.
 - Uploads are streamed with a 20 MiB limit, signature checked, assigned generated storage keys, hashed, and stored behind a storage abstraction. Storage rejects symlinks and checks integrity on access.
 - Official retrieval requires a configured source, HTTPS URL validation, safe DNS/IP resolution, bounded redirects and timeouts, TLS verification, streaming size limits, and PDF signature checks.
-- Reviewer promotion independently retrieves the document from an approved source and requires exact SHA-256 equality. Trusted documents expire by default and can be revoked. Expired/revoked evidence is excluded from retrieval.
-- Semantic indexes are per user and persisted with chunk mappings. Retrieved document text is passed to the answer provider as evidence data. Generated citations must map to retrieved chunks and valid pages.
+- Reviewer promotion independently retrieves the document from an approved source and requires exact SHA-256 equality. It extracts and validates page-grounded chunks before trusted storage, writes verified state transactionally, then indexes; indexing failure compensates back to quarantine and removes per-user vector mappings. Blob deletion checks whether another document references the content-addressed path. Trusted documents expire by default and can be revoked. Expired/revoked evidence is excluded from retrieval.
+- Semantic indexes are per user and persisted with chunk mappings. Retrieved document text is passed to the answer provider as evidence data. Generated citations must map to current verified chunks and canonical extracted page metadata. Direct claims are checked with conservative term, qualifier and numeric matching; this is not general natural-language entailment verification and may abstain on valid paraphrases.
 - SQL values are parameterized. Query text is bounded. Login attempts are throttled per client process.
 - Audit records are append-only through SQLite triggers for ordinary application connections. Sensitive database files are created with owner-only permissions.
 
@@ -26,9 +26,10 @@ CivicFin uses layered controls for document authenticity, access control, networ
 ## Known limitations
 
 - SQLite append-only triggers deter accidental or application-level mutation, but a host/database administrator can alter the database or drop triggers. Use external, access-controlled log shipping or immutable storage when stronger audit guarantees are required.
+- Promotion and content-addressed cleanup are coordinated within one API process. Concurrent multi-worker approvals and automated orphan reconciliation are not implemented. If the database cannot confirm a compensation transaction, the service retains the trusted file to avoid breaking a possibly committed verified record; an operator must reconcile the document state and storage.
 - Login throttling is process-local and can be bypassed by distributing requests across workers or instances.
 - PDF extraction and embedding run in the application process. Production deployments should isolate parsing and model inference with CPU, memory and wall-clock limits.
-- Conflict detection covers a few labeled numeric metrics; it does not reliably establish policy precedence or detect every contradiction.
+- Conflict detection covers a few labeled numeric metrics and compares available scheme, issuer, jurisdiction, financial-year, applicant-category, policy-version and date context. Missing context produces unresolved warnings; this is a heuristic, not comprehensive policy analysis or source-precedence resolution.
 - An optional OpenAI-compatible provider is configured by environment variables. Provider availability, retention and privacy depend on the chosen service and its contract.
 - No malware-scanning service, automated database migration runner, key rotation workflow, or production monitoring integration is included.
 - No OWASP compliance claim is made. A deployment owner must conduct a security review against its concrete environment and data requirements.
