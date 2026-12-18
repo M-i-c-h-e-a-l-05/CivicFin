@@ -27,6 +27,7 @@ __pycache__/
 
 # ML models and generated data
 models/
+data/demo/
 data/raw/
 data/processed/
 *.faiss

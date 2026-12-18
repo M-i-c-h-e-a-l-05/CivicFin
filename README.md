@@ -49,6 +49,8 @@ npm run dev
 
 Set `VITE_API_BASE_URL` when the API is not served from the same origin. Build and lint with `npm run build` and `npm run lint`.
 
+For the guided local hackathon demo with the official PM-KISAN source configured, see [`docs/HACKATHON_DEMO.md`](docs/HACKATHON_DEMO.md). Start its backend with `./scripts/run_demo_backend.sh`; the frontend Vite server proxies API requests to it.
+
 ## Tests
 
 From the repository root:
